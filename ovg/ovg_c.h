@@ -1145,10 +1145,10 @@ bool load_font_from_memory(font_cache_cx * p, unsigned char* fontBuffer, long fo
  * fontconfig 登记在刷新后才对 new_font_family 可见）。 */
 void get_sys_family(font_cache_cx * p);
 vec3 get_font_extents(hb_font_t * font, int height, bool vert);
-/* Text measurement shared by the UI layer.  Uses the same coverage-based
- * fallback selection and nominal advances as the renderer's font setup, but
- * does not shape the text (no kerning/ligatures/bidi).  Returns the widest
- * line width; '\n' splits lines. */
+/* Fast UI width estimate for len UTF-8 bytes. Malformed sequences use U+FFFD.
+ * Uses coverage-based fallback and nominal advances, with default-ignorable
+ * controls contributing zero as in the OpenType shaper. Does not shape the
+ * text (no kerning/ligatures/bidi). Returns the widest '\n'-delimited line. */
 float vg_measure_text_width(const font_familys_t * ffs, int fontsize, const char* text, int len);
 vg_font_metrics_t vg_get_font_metrics(const font_familys_t * ffs, float font_size);
 

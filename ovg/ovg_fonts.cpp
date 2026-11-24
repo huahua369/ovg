@@ -61,6 +61,7 @@
 #include <unicode/brkiter.h>
 #include <unicode/ustring.h>
 #include <unicode/utext.h>
+#include <unicode/utf8.h>
 
 /* HarfBuzz */
 #include <harfbuzz/hb.h>
@@ -1431,24 +1432,28 @@ glm::vec3 get_font_extents(hb_font_t* font, int height, bool vert)
 }
 
 // ── UI text measurement ──────────────────────────────────────────────────
-// This used to live in gui/vgui.cpp and called HarfBuzz directly.  It keeps
-// the exact same algorithm (per-codepoint nominal advances, coverage-based
-// fallback selection, '\n' splits lines) so moving it does not change layout.
+// The fast UI metric uses nominal advances, not full shaping.
 // Caches are owned by font_cache_cx, which shares the lifetime of the font
 // objects and is reached through the same user-data key as vg_text_run_cx.
-static uint32_t vg_measure_u8_decode(const char* text)
+static bool vg_measure_is_ignorable(uint32_t cp)
 {
-	if (!text || !*text) return 0;
-	const unsigned char* s = (const unsigned char*)text;
-	if (s[0] < 0x80) return s[0];
-	if ((s[0] & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80)
-		return ((uint32_t)(s[0] & 0x1F) << 6) | (uint32_t)(s[1] & 0x3F);
-	if ((s[0] & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80)
-		return ((uint32_t)(s[0] & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) | (uint32_t)(s[2] & 0x3F);
-	if ((s[0] & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80)
-		return ((uint32_t)(s[0] & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
-		((uint32_t)(s[2] & 0x3F) << 6) | (uint32_t)(s[3] & 0x3F);
-	return s[0];
+	// Match the default-ignorable set of HarfBuzz's OpenType shaper
+	// (hb-unicode.hh, Unicode 14 data). In particular, keep the HarfBuzz
+	// exceptions for spacing Hangul fillers and shorthand format controls.
+	switch (cp >> 8)
+	{
+	case 0x00: return cp == 0x00AD;
+	case 0x03: return cp == 0x034F;
+	case 0x06: return cp == 0x061C;
+	case 0x17: return cp >= 0x17B4 && cp <= 0x17B5;
+	case 0x18: return cp >= 0x180B && cp <= 0x180E;
+	case 0x20: return (cp >= 0x200B && cp <= 0x200F) ||
+		(cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F);
+	case 0xFE: return cp <= 0xFE0F || cp == 0xFEFF;
+	case 0xFF: return cp >= 0xFFF0 && cp <= 0xFFF8;
+	case 0x1D1: return cp >= 0x1D173 && cp <= 0x1D17A;
+	default: return cp >= 0xE0000 && cp <= 0xE0FFF;
+	}
 }
 
 static font_cache_cx* vg_measure_cache(const font_familys_t* ffs)
@@ -1480,22 +1485,21 @@ float vg_measure_text_width(const font_familys_t* ffs, int fontsize, const char*
 	}
 
 	float best = 0, cur = 0;
+	const auto* bytes = reinterpret_cast<const uint8_t*>(text);
 	for (int i = 0; i < len;)
 	{
-		unsigned char c = (unsigned char)text[i];
-		if (c == '\n')
+		UChar32 scalar;
+		U8_NEXT_OR_FFFD(bytes, i, len, scalar);
+		if (scalar == '\n')
 		{
 			best = std::max(best, cur);
 			cur = 0;
-			i++;
 			continue;
 		}
-		uint32_t cp = vg_measure_u8_decode(text + i);
-		int n = 1;
-		if (c >= 0xF0) n = 4;
-		else if (c >= 0xE0) n = 3;
-		else if (c >= 0xC0) n = 2;
-		i += n;
+		const auto cp = static_cast<uint32_t>(scalar);
+		// Ignore before fallback: a font may give the control itself a width,
+		// or lack it and return the nonzero advance of glyph 0 (.notdef).
+		if (cp >= 0x00AD && vg_measure_is_ignorable(cp)) continue;
 
 		float advance = 0;
 		bool advance_cached = false;
