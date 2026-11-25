@@ -5328,6 +5328,8 @@ ovg_recording_t* vctx_stop_recording(rvg_t* ctx0, ovg_recording_t* pr)
 		for (auto& o : rec->owned)
 			free(o.first);
 		rec->owned.clear();
+		rec->vertices.clear();
+		rec->indices.clear();
 	}
 
 	uint32_t sc = v->_rec_start_cmd;
@@ -5337,7 +5339,10 @@ ovg_recording_t* vctx_stop_recording(rvg_t* ctx0, ovg_recording_t* pr)
 	// 1) 拷贝命令
 	uint32_t cmd_count = (uint32_t)v->cmdlist.size() - sc;
 	rec->cmds.resize(cmd_count);
-	memcpy(rec->cmds.data(), &v->cmdlist[sc], sizeof(gcmd_t) * cmd_count);
+	// 空录制的 sc 正好是末尾，不可通过 operator[] 取地址。
+	if (cmd_count == 0)
+		return rec;
+	memcpy(rec->cmds.data(), v->cmdlist.data() + sc, sizeof(gcmd_t) * cmd_count);
 
 	// 2) 遍历命令 — 深拷贝 state/pattern & 重写顶点/索引偏移
 	//    同时追踪实际被引用的 [copy_v_from, copy_v_to) 和 [copy_i_from, copy_i_to)
