@@ -46,6 +46,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <span>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -59,6 +60,7 @@
 
 #if (__has_include("ovg_fonts.h"))
 #include "ovg_fonts.h"
+#include "ovg_color_glyph.h"
 #include <harfbuzz/hb.h> 
 #include <fontconfig/fontconfig.h>
 #endif
@@ -2182,6 +2184,7 @@ struct rvg_cx :public rvg_t {
 
 	vg_map<vg_image_t*, vg_image_desc_t> _images;
 	vg_vector<vg_image_desc_t*> _images_up;
+	std::unordered_map<vg_image_t*, std::shared_ptr<ovg_color_tile>> color_tiles;
 
 	// 23d
 	geom_primitive gps;
@@ -2296,6 +2299,7 @@ void rvg_cx::clear_all()
 		}
 	}
 	_images.clear();
+	color_tiles.clear();
 	// 清空录制快照 — clear_all() 在帧边界调用，cmdlist/_vertex/_indices 都被清了，
 	// 此时旧的 _rec_start_* 索引已经失效，必须复位，否则 stop_recording 会越界读。
 	_recording = false;
@@ -5320,6 +5324,13 @@ ovg_recording_t* vctx_stop_recording(rvg_t* ctx0, ovg_recording_t* pr)
 	if (!v || !v->_recording) return nullptr;
 	v->_recording = false;
 
+	// A display list does not own geometry vertices or image descriptors.
+	// Do not cache a list that would replay a dangling color-tile quad.
+	if (std::any_of(v->cmdlist.begin() + v->_rec_start_cmd, v->cmdlist.end(),
+		[](const gcmd_t& cmd) {
+			return cmd.g.stype == DRAW_GEOM && (cmd.g.state.flags & ovg_color_tile_clip);
+		})) return nullptr;
+
 	auto rec = pr ? pr : new ovg_recording_t();
 	if (pr)
 	{
@@ -7196,19 +7207,19 @@ void get_sys_family(font_cache_cx* p) {
 #ifdef OVG_FONT_H
 // 位图字形按 atlas 合批。缓存只清长度、保留 capacity，
 // 因此连续帧/同一文本的多次提交（阴影、描边、主文本）不会反复分配顶点缓冲。
-void build_raster_batches(text_raster_cache& cache, const text_draw_list* list)
+void build_raster_batches(text_raster_cache& cache, std::span<const glyph_draw_cmd> cmds, bool has_color)
 {
 	cache.begin();
 
 	size_t glyph_count = 0;
-	for (const auto& cmd : list->cmds) {
+	for (const auto& cmd : cmds) {
 		if (cmd.type == glyph_draw_cmd::RASTER)
 			++glyph_count;
 	}
 	if (!glyph_count)
 		return;
 
-	for (const auto& cmd : list->cmds) {
+	for (const auto& cmd : cmds) {
 		if (cmd.type != glyph_draw_cmd::RASTER)
 			continue;
 
@@ -7230,7 +7241,7 @@ void build_raster_batches(text_raster_cache& cache, const text_draw_list* list)
 		b.uvs.push_back(cmd.uv_rect.x); b.uvs.push_back(cmd.uv_rect.w);
 
 		auto color = cmd.color;
-		if (list->has_color && cmd.entry->has_color)
+		if (has_color && cmd.entry->has_color)
 			color = -1;
 		b.colors.push_back(color);
 		b.colors.push_back(color);
@@ -7283,14 +7294,14 @@ void submit_raster_batches(CB* cb, rvg_t* rvg, text_raster_cache& cache)
 }
 
 // 对象模式：整段文本复用同一个 path/state，避免每个字形都从 内存管理 分配并释放
-void submit_vector_cmds(ovg_canvas_cb* cb, rvg_t* rvg, const text_draw_list* list, bool stroke_mode, float stroke_width)
+void submit_vector_cmds(ovg_canvas_cb* cb, rvg_t* rvg, std::span<const glyph_draw_cmd> cmds, bool stroke_mode, float stroke_width)
 {
 	ovg_path_t* path = nullptr;
 	vg_state_save_t* st = nullptr;
 	ovg_path_t* old_path = rvg->path;
 	vg_state_save_t* old_st = rvg->st;
 
-	for (const auto& cmd : list->cmds) {
+	for (const auto& cmd : cmds) {
 		if (cmd.type != glyph_draw_cmd::VECTOR)
 			continue;
 
@@ -7336,11 +7347,11 @@ void submit_vector_cmds(ovg_canvas_cb* cb, rvg_t* rvg, const text_draw_list* lis
 }
 
 // ctx 模式：整段文本只 save/restore 一次，逐字形恢复基准矩阵后重新灌入路径
-void submit_vector_cmds_ctx(ovg_ctx_cb* cb, rvg_t* rvg, const text_draw_list* list, bool stroke_mode, float stroke_width)
+void submit_vector_cmds(ovg_ctx_cb* cb, rvg_t* rvg, std::span<const glyph_draw_cmd> cmds, bool stroke_mode, float stroke_width)
 {
 	bool saved = false;
 	glm::mat3x2 base_mat = glm::mat3x2(1.0);
-	for (const auto& cmd : list->cmds) {
+	for (const auto& cmd : cmds) {
 		if (cmd.type != glyph_draw_cmd::VECTOR)
 			continue;
 
@@ -7593,10 +7604,102 @@ static bool vctx_add_text_glow_batch(rvg_t* rvg, const vg_text_glow_run_t* runs,
 	return mask.submit(dc);
 }
 
-// ovg_text.cpp 
+template<class CB>
+static void submit_color_glyph(CB* cb, rvg_t* rvg, const glyph_draw_cmd& cmd)
+{
+	auto* dc = static_cast<rvg_cx*>(rvg);
+	auto* tile = cmd.color_tile.get();
+	float x = cmd.pos.x, y = cmd.pos.y;
+	float w, h;
+	uint32_t color = cmd.color;
+	if (tile) {
+		if (dc->color_tiles.try_emplace(tile, cmd.color_tile).second) {
+			vg_image_desc_t desc{};
+			desc.width = tile->width;
+			desc.height = tile->height;
+			desc.format = VG_FORMAT_BGRA8;
+			desc.stride = tile->width * sizeof(uint32_t);
+			desc.pixels = tile->pixels.data();
+			desc.idx = ovg_color_tile_tag;
+			dc->_images.emplace(tile, desc); // Immutable; renderer uploads once per owner.
+		}
+		const float ratio = float(cmd.fontsize) / tile->raster_size;
+		x += tile->x * ratio;
+		y += tile->y * ratio;
+		w = tile->width * ratio;
+		h = tile->height * ratio;
+		color = 0xffffffffu;
+	}
+	else {
+		// Missing paint has no texture allocation. Keep the pen and scene
+		// ordering unchanged, and fit the placeholder inside the glyph advance.
+		w = std::max(1.0f, std::abs(cmd.size.x) * .64f);
+		h = cmd.fontsize * .70f;
+		x += std::abs(cmd.size.x) * .18f;
+		y -= h;
+		const uint32_t a = color >> 24;
+		const auto premul = [color, a](int shift) { return (((color >> shift & 0xff) * a + 127) / 255) << shift; };
+		color = (color & 0xff000000u) | premul(0) | premul(8) | premul(16);
+	}
+	const uint32_t colors[] = {color,color,color,color};
+	float xy[] = {x,y, x+w,y, x+w,y+h, x,y+h};
+	if constexpr (std::is_convertible_v<CB*, ovg_ctx_cb*>) {
+		glm::mat3x2 mat(1.0f);
+		cb->get_matrix(rvg, &mat);
+		for (int i = 0; i < 8; i += 2) {
+			const auto pos = mat * glm::vec3(xy[i], xy[i + 1], 1.0f);
+			xy[i] = pos.x;
+			xy[i + 1] = pos.y;
+		}
+	}
+	const float uv[] = {0,0, 1,0, 1,1, 0,1};
+	const uint16_t indices[] = {0,1,2, 0,2,3};
+	const auto state = dc->gps.curState;
+	dc->gps.curState.flags |= ovg_color_tile_clip;
+	cb->add_geometry(rvg, tile, xy, 2*sizeof(float), colors, sizeof(uint32_t),
+		uv, 2*sizeof(float), 4, indices, 6, sizeof(uint16_t), 1);
+	dc->gps.curState = state;
+}
+
+template<class CB>
+static void submit_text_glyphs(CB* cb, rvg_t* rvg, text_raster_cache& batches, const text_draw_list* list)
+{
+	const std::span<const glyph_draw_cmd> cmds = list->cmds;
+	if (!list->has_color_fallback) {
+		build_raster_batches(batches, cmds, list->has_color);
+		submit_raster_batches(cb, rvg, batches);
+		submit_vector_cmds(cb, rvg, cmds, false, 0);
+		return;
+	}
+	// Do not move a fallback glyph, or an ordinary glyph from another atlas,
+	// across a previously shaped glyph that can overlap it.
+	for (size_t first = 0; first < cmds.size();) {
+		const auto& cmd = cmds[first];
+		size_t end = first + 1;
+		switch (cmd.type) {
+		case glyph_draw_cmd::RASTER:
+			while (end < cmds.size() && end - first < 16384 &&
+				cmds[end].type == cmd.type && cmds[end].entry->atlas_img == cmd.entry->atlas_img) ++end;
+			build_raster_batches(batches, cmds.subspan(first, end - first), list->has_color);
+			submit_raster_batches(cb, rvg, batches);
+			break;
+		case glyph_draw_cmd::VECTOR:
+			while (end < cmds.size() && cmds[end].type == cmd.type) ++end;
+			submit_vector_cmds(cb, rvg, cmds.subspan(first, end - first), false, 0);
+			break;
+		case glyph_draw_cmd::COLOR_TILE:
+		case glyph_draw_cmd::MISSING_COLOR:
+			submit_color_glyph(cb, rvg, cmd);
+			break;
+		}
+		first = end;
+	}
+}
+
+// ovg_text.cpp
 void ovg_canvas_cx::submit_vector_glyphs_stroked(rvg_t* rvg, const text_draw_list* list, float stroke_width)
 {
-	submit_vector_cmds(this, rvg, list, true, stroke_width);
+	submit_vector_cmds(this, rvg, list->cmds, true, stroke_width);
 }
 void ovg_canvas_cx::submit_draw_list(rvg_t* rvg, const text_draw_list* list)
 {
@@ -7611,16 +7714,11 @@ void ovg_canvas_cx::submit_draw_list(rvg_t* rvg, const text_draw_list* list)
 	auto mat = ovg_ortho(rvg->width, rvg->height, -1.0f, 1.0f, 0);
 	cb->set_geom_state(rvg, &info2d, &mat);
 
-	// 位图 glyph：按 atlas 合批（容器复用）
-	build_raster_batches(batches, list);
-	submit_raster_batches(cb, rvg, batches);
-
-	// 矢量 glyph：整段复用 path/state
-	submit_vector_cmds(cb, rvg, list, false, 0.0f);
+	submit_text_glyphs(cb, rvg, batches, list);
 }
 void ovg_ctx_cx::submit_vector_glyphs_stroked(rvg_t* rvg, const text_draw_list* list, float stroke_width)
 {
-	submit_vector_cmds_ctx(this, rvg, list, true, stroke_width);
+	submit_vector_cmds(this, rvg, list->cmds, true, stroke_width);
 }
 void ovg_ctx_cx::submit_draw_list(rvg_t* rvg, const text_draw_list* list)
 {
@@ -7635,12 +7733,7 @@ void ovg_ctx_cx::submit_draw_list(rvg_t* rvg, const text_draw_list* list)
 	auto mat = ovg_ortho(rvg->width, rvg->height, -1.0f, 1.0f, 0);
 	cb->set_geom_state(rvg, &info2d, &mat);
 
-	// 位图 glyph：按 atlas 合批（容器复用）
-	build_raster_batches(batches, list);
-	submit_raster_batches(cb, rvg, batches);
-
-	// 矢量 glyph：整段只 save/restore 一次
-	submit_vector_cmds_ctx(cb, rvg, list, false, 0.0f);
+	submit_text_glyphs(cb, rvg, batches, list);
 }
 void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_run_cx* run)
 {
@@ -7707,11 +7800,12 @@ void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_ru
 	if (!has_glow || (ts->color >> 24) != 0) {
 		main_list.clear();
 		main_list.has_color = true;
-		run->populate_draw_list(main_list, offset_x, baseline_y, ts->color, vg_text_run_cx::RASTER_FIRST);
+		run->populate_draw_list(main_list, offset_x, baseline_y, ts->color, vg_text_run_cx::COLOR_BODY);
 		if (ctxp)
 			submit_draw_list(*ctxp, rvg, &main_list);
 		else if (ocbp)
 			submit_draw_list(*ocbp, rvg, &main_list);
+		main_list.clear(); // Submitted tiles are now retained only by the frame and cache.
 	}
 	if (has_glow && effect.type == VG_EFFECT_INNER_GLOW)
 		submit_text_glow(dc, ctxp != nullptr, *run, origin, effect);

@@ -14,9 +14,11 @@
 #include <utility>
 #include <functional>
 #include <tuple>
+#include <memory>
 extern "C" {
 #endif
 	typedef struct hb_raster_image_t hb_raster_image_t;
+	typedef struct hb_raster_paint_t hb_raster_paint_t;
 	typedef struct hb_glyph_position_t hb_glyph_position_t;
 	typedef struct hb_buffer_t hb_buffer_t;
 	typedef struct hb_draw_funcs_t hb_draw_funcs_t;
@@ -42,6 +44,8 @@ enum class SubpixelLayout {
 
 struct vg_font;
 struct FontStyle;
+struct ovg_color_tile;
+struct ovg_color_tile_budget;
 class usp_ac_cx;
 
 // 纹理图像打包器接口
@@ -105,6 +109,7 @@ struct glyph_atlas_entry {
 	size_t path_size;
 	int em_units = 1;
 	bool has_color = false;
+	bool colr = false; // Per shaped glyph, independent of atlas and outline availability.
 };
 struct path_builder {
 	std::vector<float> data;
@@ -167,6 +172,10 @@ public:
 	std::unordered_map<uint64_t, glyph_atlas_entry> _sub_glyph_cache;
 	// 位图缓存
 	image_cache_cx image_cache;
+	std::shared_ptr<ovg_color_tile_budget> color_tile_budget;
+	size_t color_tile_entry_limit = 1024;
+	hb_raster_paint_t* (*create_color_paint)() = nullptr; // Internal failure-injection seam.
+	std::shared_ptr<ovg_color_tile> get_color_tile(hb_font_t* font, uint32_t glyph, int fontsize);
 	path_builder temp_path;
 	hb_draw_funcs_t* funcs = 0;
 	FcConfig* cfg = 0;
@@ -214,6 +223,7 @@ private:
 	FontStyle* materialize(FontStyle* base, int weight, int slant);
 	void clear_variants();
 	void clear_glyphs_and_measurements();
+	std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<ovg_color_tile>> color_tiles;
 };
  
 
@@ -236,7 +246,7 @@ struct vg_text_extents_t {
 	float y_bearing;
 };
 struct glyph_draw_cmd {
-	enum { RASTER, VECTOR } type;
+	enum { RASTER, VECTOR, COLOR_TILE, MISSING_COLOR } type;
 	glyph_atlas_entry* entry;
 	glm::vec2         pos;      // 字形位置（已加 pen offset）
 	glm::vec2         size;     // 像素尺寸
@@ -244,6 +254,7 @@ struct glyph_draw_cmd {
 	uint32_t          color;
 
 	int fontsize = 18;
+	std::shared_ptr<ovg_color_tile> color_tile;
 };
 
 struct text_draw_list {
@@ -251,6 +262,7 @@ struct text_draw_list {
 	vg_text_extents_t           extents;
 	int fontsize = 18;
 	bool has_color = false;	// 彩色启用
+	bool has_color_fallback = false;
 	void clear();
 	void push_raster(glyph_atlas_entry* e, float x, float y, float w, float h, const glm::vec4& uv, uint32_t c);
 	void push_vector(glyph_atlas_entry* e, float x, float y, uint32_t c);
@@ -279,7 +291,7 @@ struct layout_options {
 class vg_text_run_cx
 {
 public:
-	enum render_mode { RASTER_FIRST, VECTOR_ONLY };
+	enum render_mode { RASTER_FIRST, VECTOR_ONLY, COLOR_BODY, CPU_RGBA };
 
 private:
 	const font_familys_t* _ffs = nullptr;

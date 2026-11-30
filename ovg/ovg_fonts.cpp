@@ -70,6 +70,8 @@
 
 #include "ovg.h"
 #include "ovg_fonts.h"
+#include "ovg_color_glyph.h"
+#include <mutex>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STB_RECT_PACK_IMPLEMENTATION
@@ -573,6 +575,7 @@ face_coordinates resolve_coordinates(const FontStyle& fs, int weight, int slant)
 } // namespace
 
 font_cache_cx::font_cache_cx()
+	: color_tile_budget(std::make_shared<ovg_color_tile_budget>())
 {
 	get_sys_family();
 }
@@ -619,6 +622,7 @@ void font_cache_cx::clear_glyphs_and_measurements()
 	}
 	glyph_cache.clear();
 	_sub_glyph_cache.clear();
+	color_tiles.clear();
 	image_cache.clear();
 	text_width_cache.clear();
 	glyph_advance_cache.clear();
@@ -1089,7 +1093,156 @@ struct glyph_raster_recycler
 };
 using glyph_raster = std::unique_ptr<hb_raster_image_t, glyph_raster_recycler>;
 
+static bool glyph_has_colr(hb_face_t* face, uint32_t gid)
+{
+	return hb_ot_color_glyph_has_paint(face, gid) ||
+		hb_ot_color_glyph_get_layers(face, gid, 0, nullptr, nullptr) != 0;
+}
+
+static bool glyph_has_paint(vg_font* hp, uint32_t gid)
+{
+	auto* face = hb_font_get_face(hp->font);
+	// Leave SVG on its pre-existing raster path; this does not add SVG decoding.
+	unsigned svg_index = 0;
+	return hp->pnt && (glyph_has_colr(face, gid) ||
+		hb_ot_color_glyph_get_svg_document_index(face, gid, &svg_index));
+}
+
 static glyph_raster build_glyph_image_hb(vg_font* hp, uint32_t gid, int font_size, glm::ivec4* ot, const glm::vec2& scale);
+
+namespace {
+struct color_tile_registry {
+	std::mutex mutex;
+	std::map<vg_image_t*, std::weak_ptr<ovg_color_tile>> tiles;
+};
+const auto& live_color_tiles()
+{
+	static const auto registry = std::make_shared<color_tile_registry>();
+	return registry;
+}
+}
+
+std::shared_ptr<ovg_color_tile> ovg_new_color_tile()
+{
+	auto registry = live_color_tiles();
+	std::shared_ptr<ovg_color_tile> tile(new ovg_color_tile{}, [registry](ovg_color_tile* tile) {
+		{
+			const std::lock_guard lock(registry->mutex);
+			registry->tiles.erase(tile);
+		}
+		delete tile;
+	});
+	const std::lock_guard lock(registry->mutex);
+	registry->tiles.emplace(tile.get(), tile);
+	return tile;
+}
+
+std::shared_ptr<ovg_color_tile> ovg_find_color_tile(vg_image_t* image)
+{
+	const auto& registry = live_color_tiles();
+	const std::lock_guard lock(registry->mutex);
+	const auto it = registry->tiles.find(image);
+	return it == registry->tiles.end() ? nullptr : it->second.lock();
+}
+
+std::shared_ptr<ovg_color_tile> font_cache_cx::get_color_tile(hb_font_t* font, uint32_t gid, int fontsize)
+{
+	const auto* fs = static_cast<FontStyle*>(hb_font_get_user_data(font, &fontStyleKey));
+	const auto key = std::pair{fs->id, gid};
+	if (const auto found = color_tiles.find(key); found != color_tiles.end()) return found->second;
+	auto& budget = *color_tile_budget;
+	if (color_tiles.size() >= color_tile_entry_limit) {
+		++budget.rejected;
+		return {};
+	}
+
+	// Negative entries prevent repeated allocation/paint attempts on each redraw.
+	try {
+		auto& cached = color_tiles.try_emplace(key).first->second;
+		int old_x = 0, old_y = 0;
+		hb_font_get_scale(font, &old_x, &old_y);
+		struct scale_guard {
+			hb_font_t* font;
+			int x, y;
+			~scale_guard() { hb_font_set_scale(font, x, y); }
+		} guard{font, old_x, old_y};
+
+		constexpr int padding = 2;
+		int raster_size = std::clamp(fontsize, 1, 4096);
+		hb_raster_extents_t box{};
+		size_t bytes = 0;
+		for (;;) {
+			hb_font_set_scale(font, raster_size, raster_size);
+			hb_glyph_extents_t ink{};
+			if (!hb_font_get_glyph_extents(font, gid, &ink) || ink.width <= 0 || ink.height >= 0) {
+				++budget.raster_failures;
+				return {};
+			}
+			const int64_t w = int64_t(ink.width) + 2 * padding;
+			const int64_t h = -int64_t(ink.height) + 2 * padding;
+			const int64_t x = int64_t(ink.x_bearing) - padding;
+			const int64_t y = -int64_t(ink.y_bearing) - padding;
+			if (x < INT32_MIN || x + w > INT32_MAX || y < INT32_MIN || y + h > INT32_MAX) {
+				++budget.raster_failures;
+				return {};
+			}
+			const auto remaining = budget.cpu_limit - std::min(budget.cpu_bytes.load(), budget.cpu_limit);
+			if (w <= ovg_color_tile_side && h <= ovg_color_tile_side) {
+				bytes = size_t(w) * size_t(h) * sizeof(uint32_t);
+				if (bytes <= remaining) {
+					box = {(int)x, (int)y,
+						(unsigned)w, (unsigned)h, (unsigned)(w * sizeof(uint32_t))};
+					break;
+				}
+			}
+			if (raster_size <= 64) {
+				++budget.rejected;
+				return {};
+			}
+			// Recompute bounds at the new font scale; never render then downsample.
+			const double fit = (ovg_color_tile_side - 2.0 * padding) /
+				double(std::max<int64_t>(w - 2 * padding, h - 2 * padding));
+			raster_size = std::max(64, fit < 1 ? std::min(raster_size - 1, int(raster_size * fit)) : raster_size / 2);
+		}
+		auto tile = ovg_new_color_tile();
+		tile->pixels.resize(bytes / sizeof(uint32_t));
+		budget.cpu_bytes += bytes;
+		tile->budget = color_tile_budget;
+
+		// A short-lived context cannot accumulate a work surface per loaded face.
+		const std::unique_ptr<hb_raster_paint_t, decltype(&hb_raster_paint_destroy)>
+			paint(create_color_paint ? create_color_paint() : hb_raster_paint_create_or_fail(),
+				hb_raster_paint_destroy);
+		if (paint) {
+			hb_raster_paint_set_extents(paint.get(), &box);
+			hb_raster_paint_set_foreground(paint.get(), HB_COLOR(255, 255, 255, 255));
+			hb_raster_paint_set_transform(paint.get(), 1, 0, 0, -1, 0, 0);
+			if (hb_raster_paint_glyph_or_fail(paint.get(), font, gid)) {
+				const std::unique_ptr<hb_raster_image_t, decltype(&hb_raster_image_destroy)>
+					image(hb_raster_paint_render(paint.get()), hb_raster_image_destroy);
+				hb_raster_extents_t actual{};
+				if (image && hb_raster_image_get_format(image.get()) == HB_RASTER_FORMAT_BGRA32) {
+					hb_raster_image_get_extents(image.get(), &actual);
+					const auto* data = hb_raster_image_get_buffer(image.get());
+					if (data && actual.width == box.width && actual.height == box.height && actual.stride == box.stride) {
+						memcpy(tile->pixels.data(), data, bytes);
+						tile->width = (int)box.width;
+						tile->height = (int)box.height;
+						tile->x = box.x_origin;
+						tile->y = box.y_origin;
+						tile->raster_size = raster_size;
+						cached = tile;
+						return cached;
+					}
+				}
+			}
+		}
+		++budget.raster_failures;
+	} catch (const std::bad_alloc&) {
+		++budget.raster_failures;
+	}
+	return {};
+}
 
 glyph_atlas_entry* font_cache_cx::get_cache_lookup_glyph(hb_font_t* font, uint32_t glyph_id, int fontsize)
 {
@@ -1097,14 +1250,14 @@ glyph_atlas_entry* font_cache_cx::get_cache_lookup_glyph(hb_font_t* font, uint32
 	auto font_ptr = (FontStyle*)hb_font_get_user_data(font, (hb_user_data_key_t*)&fontStyleKey);
 	uint32_t font_id = font_ptr->id;
 	hb_font_set_scale(font, fontsize, fontsize);
-	hb_glyph_extents_t extents;
+	hb_glyph_extents_t extents{};
 	hb_font_get_glyph_extents(font, glyph_id, &extents);
 
 	int em = hb_face_get_upem(hb_font_get_face(font));
 	float scale = fontsize / (float)em;
 
 	auto px_w = (extents.width);
-	auto px_h = (-extents.height);
+	auto px_h = -int64_t(extents.height);
 
 	bool use_raster = (px_w <= max_raster_size && px_h <= max_raster_size && px_w > 0 && px_h > 0);
 
@@ -1144,6 +1297,7 @@ glyph_atlas_entry* font_cache_cx::get_cache_lookup_glyph(hb_font_t* font, uint32
 			entry.path_size = temp_path.data.size();
 			entry.em_units = em;
 			entry.font = font;
+			entry.colr = glyph_has_colr(hb_font_get_face(font), glyph_id);
 			auto [it2, ok] = glyph_cache.emplace(gk.v, entry);
 			ret = &it2->second;
 		}
@@ -1152,6 +1306,10 @@ glyph_atlas_entry* font_cache_cx::get_cache_lookup_glyph(hb_font_t* font, uint32
 		}
 		if (!use_raster)return ret;
 	}
+	// A small ink box with a large bearing can still request a large legacy
+	// paint surface. Route it to the bounded tile instead of growing the atlas.
+	if (ret->colr && (std::abs(int64_t(extents.x_bearing)) + px_w + 4 > ovg_color_tile_side ||
+		std::abs(int64_t(extents.y_bearing)) + px_h + 1 > ovg_color_tile_side)) return ret;
 
 	gk.s.k.y = (uint16_t)use_raster ? fontsize : 0;// 大号字符统一绑定0字号
 	glm::ivec2 fsc = { 1,1 };
@@ -1181,7 +1339,7 @@ glyph_atlas_entry* font_cache_cx::get_cache_lookup_glyph(hb_font_t* font, uint32
 		img_ds.fmt = hb_raster_image_get_format(img.get());
 		img_ds.data = (uint8_t*)hb_raster_image_get_buffer(img.get());
 
-		const bool exact_bounds = fsc.x == 1 && !hp->pnt;
+		const bool exact_bounds = fsc.x == 1 && !glyph_has_paint(hp, glyph_id);
 		int ow = rc.z / fsc.x;
 		if (!exact_bounds && ow > fontsize) ++ow;
 		// A tightly bounded mask needs an empty texel on all sides when sampled.
@@ -1190,7 +1348,9 @@ glyph_atlas_entry* font_cache_cx::get_cache_lookup_glyph(hb_font_t* font, uint32
 		ovg_image_data* img_data = image_cache.push_cache_size({ow + 2 * gutter, stored_h + 2 * gutter}, &pos);
 		if (!img_data) return ret;
 		pos += glm::ivec2(gutter);
-		gfont_copy_image(img_data, pos.x, pos.y, -1, &img_ds, rc, false, fsc.x > 1, SubpixelLayout::RGB);
+		const bool colored = gfont_copy_image(img_data, pos.x, pos.y, -1, &img_ds, rc, false, fsc.x > 1, SubpixelLayout::RGB);
+
+		if (ret->colr && !colored) return ret;
 
 		glyph_atlas_entry entry{};
 		entry.atlas_img = img_data;  // ovg_image_data 继承自 vg_image_t
@@ -1201,7 +1361,8 @@ glyph_atlas_entry* font_cache_cx::get_cache_lookup_glyph(hb_font_t* font, uint32
 		entry.path_size = ret->path_size;
 		entry.em_units = em;
 		entry.font = font;
-		entry.has_color = font_ptr->font.pnt ? true : false;
+		entry.has_color = colored;
+		entry.colr = ret->colr;
 		auto [it2, ok] = gca->emplace(gk.v, entry);
 		ret = &it2->second;
 	}
@@ -1638,8 +1799,10 @@ static glyph_raster build_glyph_image_hb(vg_font* hp, uint32_t gid, int font_siz
 	glyph_raster img(nullptr, {hp});
 	auto* rdr = hp->rdr;
 	auto* font = hp->font;
-	auto* pnt = hp->pnt;
-	hb_raster_draw_reset(rdr);
+	const bool colr = glyph_has_colr(hb_font_get_face(font), gid);
+	auto* pnt = glyph_has_paint(hp, gid) ? hp->pnt : nullptr;
+	if ((colr && !pnt) || (!rdr && !pnt)) return img;
+	if (rdr) hb_raster_draw_reset(rdr);
 	hb_font_set_scale(font, font_size, font_size);
 	const bool exact_bounds = scale.x == 1 && scale.y == 1 && !pnt;
 	if (exact_bounds)
@@ -1669,11 +1832,20 @@ static glyph_raster build_glyph_image_hb(vg_font* hp, uint32_t gid, int font_siz
 			hb_raster_paint_set_extents(pnt, &box);
 			hb_raster_paint_set_foreground(pnt, HB_COLOR(255, 255, 255, 255));
 			hb_raster_paint_set_transform(pnt, 1.f, 0.f, 0.f, -1.f, 0.f, 0.f);
-			hb_raster_paint_glyph(pnt, font, gid);
-			img.reset(hb_raster_paint_render(pnt));
+			if (colr) {
+				if (hb_raster_paint_glyph_or_fail(pnt, font, gid))
+					img.reset(hb_raster_paint_render(pnt));
+				else
+					hb_raster_paint_clear(pnt);
+			} else {
+				hb_raster_paint_glyph(pnt, font, gid);
+				img.reset(hb_raster_paint_render(pnt));
+			}
 			img.get_deleter().painted = !!img;
 		}
-		if (!img)
+		if (colr && (!img || hb_raster_image_get_format(img.get()) != HB_RASTER_FORMAT_BGRA32))
+			return glyph_raster(nullptr, {hp});
+		if (!img && rdr)
 		{
 			hb_raster_draw_set_extents(rdr, &box);
 			hb_raster_draw_set_transform(rdr, 1.f, 0.f, 0.f, -1.f, 0.f, 0.f);
@@ -2398,7 +2570,7 @@ stb_packer* image_cache_cx::get_last_packer(bool isnew)
 	return *_packer.rbegin();
 }
 
-void text_draw_list::clear() { cmds.clear(); }
+void text_draw_list::clear() { cmds.clear(); has_color_fallback = false; }
 void text_draw_list::push_raster(glyph_atlas_entry* e, float x, float y, float w, float h, const glm::vec4& uv, uint32_t c) {
 	cmds.push_back({ glyph_draw_cmd::RASTER, e, {x,y}, {w,h}, uv, c ,fontsize });
 }
@@ -2821,8 +2993,14 @@ void vg_text_run_cx::populate_draw_list(text_draw_list& list, float origin_x, fl
 			auto* e = g.cache_entry;
 			float x = pen_x + g.x_offset;
 			float y = pen_y + g.y_offset;
-			if (mode == VECTOR_ONLY || !e->atlas_img) {
-				if (e->path_data) {
+			if (mode == COLOR_BODY && e->colr && !e->atlas_img) {
+				auto tile = _cache->get_color_tile(e->font, g.glyph_id, _fontsize);
+				const auto type = tile ? glyph_draw_cmd::COLOR_TILE : glyph_draw_cmd::MISSING_COLOR;
+				list.has_color_fallback = true;
+				list.cmds.push_back({type, e, {x,y}, {g.x_advance,0}, {}, color, _fontsize, std::move(tile)});
+			}
+			else if (mode == VECTOR_ONLY || !e->atlas_img) {
+				if (e->path_data || (mode == CPU_RGBA && e->colr)) {
 					list.push_vector(e, x, y, color);
 				}
 			}
@@ -2997,7 +3175,7 @@ static bool prepare_rgba8_layout(vg_text_rgba_layout& layout, font_cache_cx* cac
         ox < INT32_MIN || ox > INT32_MAX || oy < INT32_MIN || oy > INT32_MAX)
         return false;
     run.populate_draw_list(layout.draw, (float)(int)ox,
-        (float)((double)(int)oy + bx.baseline), 0, vg_text_run_cx::RASTER_FIRST);
+        (float)((double)(int)oy + bx.baseline), 0, vg_text_run_cx::CPU_RGBA);
     for (const auto& cmd : layout.draw.cmds)
         if (cmd.type == glyph_draw_cmd::VECTOR) layout.vector_ids.try_emplace(cmd.entry, 0);
     if (!layout.vector_ids.empty()) {

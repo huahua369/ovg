@@ -351,6 +351,8 @@ cb->add_text(vg, &t, &ts, &box);
 
 `text_style_t` 关键字段：`fontsize`、`lineheight`、`align`（0~1）、`shadow_pos`、`stroke`（正负含义不同）、`color`/`color_stroke`/`color_shadow`、`min_subpixel`。
 
+SDL3 GPU 正文保留字体自带的 COLRv0/v1 颜色。普通小字和能放入原图集的彩字继续使用图集；过大的彩字使用独立位图。该回退每张最多 512×512，单字体缓存的留存像素、标称 GPU 纹理各最多 4 MiB。不足时先降低采样密度，再用缺字块占位，不改变字宽；驱动和 HarfBuzz 的工作内存不计入该预算。此路径不提供矢量渐变，也不新增对 CBDT 或 SVG 彩字的支持。
+
 #### 缓存到 RGBA 内存
 
 `vg_render_text_rgba8` 不需要 GPU，将整形后的正文以 source-over 合成到调用方的 RGBA8 缓冲，结果可由外部保存或上传纹理。像素按从上到下排列，颜色为**预乘 alpha**；缓冲的已有内容也须为预乘 alpha。首次使用可先清零。`text.pos`、`box.baseline` 和对齐规则与 `add_text` 相同，`clip` 可单独指定像素裁剪矩形，详细限制见头文件。

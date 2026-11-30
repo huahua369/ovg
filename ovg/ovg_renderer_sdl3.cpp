@@ -57,6 +57,7 @@ shader规则：
 #define OVG_HAS_VULKAN_HEADERS 0
 #endif
 #include "ovg_renderer_sdl3.h"
+#include "ovg_color_glyph_sdl3.h"
  // ========================================================================
  // 着色器 SPIR-V 数据（extern 声明，链接时从 spv 数组引入）
  // ========================================================================
@@ -179,6 +180,7 @@ struct ovg_device_t {
 	SDL_GPUComputePipeline* comp_pipe[10] = {};
 	sdl3gpu_texture* emptyTexture = nullptr;
 	SDL_GPUShaderFormat supportedFormats = SDL_GPU_SHADERFORMAT_INVALID;
+	ovg_sdl3_color_tiles::retirement* retired_color_tiles = nullptr;
 
 };
 class gpu_buffer_cx
@@ -302,6 +304,7 @@ struct ovg_ctx_t {
 	OvgGpuBuffers* gpubuf = 0;
 	// 纹理管理
 	vg_unordered_map<uint32_t, sdl3gpu_texture*> textures;
+	ovg_sdl3_color_tiles color_tiles;
 	// 释放列队
 	std::queue<sdl3gpu_texture*> texq;
 	uint32_t next_image_id = 0;
@@ -1607,9 +1610,10 @@ static pipelinestate_p_internal create_geom_pipeline(ovg_ctx_t* ctx, const gem_i
 	dsState.enable_depth_write = (info->flags & (uint8_t)depth_stencil_State::d_depthwrite_enable) != 0;
 	dsState.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
 	dsState.enable_stencil_test = (info->flags & (uint8_t)depth_stencil_State::d_stenciltest_enable) != 0;
-	dsState.compare_mask = 0xFF;
+	const bool color_tile_clip = (info->flags & ovg_color_tile_clip) != 0;
+	dsState.compare_mask = color_tile_clip ? STENCIL_CLIP_BIT : 0xFF;
 	dsState.write_mask = 0;
-	dsState.front_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+	dsState.front_stencil_state.compare_op = color_tile_clip ? SDL_GPU_COMPAREOP_EQUAL : SDL_GPU_COMPAREOP_ALWAYS;
 	dsState.front_stencil_state.pass_op = SDL_GPU_STENCILOP_KEEP;
 	dsState.front_stencil_state.fail_op = SDL_GPU_STENCILOP_KEEP;
 	dsState.front_stencil_state.depth_fail_op = SDL_GPU_STENCILOP_KEEP;
@@ -1763,6 +1767,7 @@ ovg_device_t* new_sdl3gpu_device(SDL_GPUDevice* gpuDevice) {
 
 	ovg_device_t* dev = new ovg_device_t();
 	dev->gpuDevice = gpuDevice;
+	dev->retired_color_tiles = ovg_sdl3_color_tiles::retirement::attach(gpuDevice);
 
 	dev->supportedFormats = detect_supported_shader_format(gpuDevice);
 
@@ -1828,6 +1833,7 @@ ovg_device_t* new_sdl3gpu_device(SDL_GPUDevice* gpuDevice) {
 
 void free_sdl3gpu_device(ovg_device_t* dev) {
 	if (!dev) return;
+	if (dev->retired_color_tiles) dev->retired_color_tiles->detach(dev->gpuDevice);
 
 	if (dev->emptyTexture) {
 		destroy_texture(dev->emptyTexture);
@@ -1884,7 +1890,7 @@ ovg_ctx_t* new_ovgctx_sdl3(ovg_device_t* dev, SDL_GPUTextureFormat colorFormat, 
 
 void free_ovgctx_sdl3(ovg_ctx_t* ctx) {
 	if (!ctx) return;
-	SDL_WaitForGPUIdle(ctx->device->gpuDevice);
+	ctx->color_tiles.close(ctx->device->gpuDevice, ctx->device->retired_color_tiles);
 	// 释放 fence 与延迟销毁队列中的纹理
 	if (ctx->tex_free_fence) {
 		SDL_ReleaseGPUFence(ctx->device->gpuDevice, ctx->tex_free_fence);
@@ -2171,7 +2177,7 @@ void deferred_free_advance(ovg_ctx_t* r);
 
 void ovg_wait_idle(ovg_ctx_t* ctx) {
 	if (!ctx || !ctx->device) return;
-	SDL_WaitForGPUIdle(ctx->device->gpuDevice);
+	ctx->color_tiles.collect(ctx->device->gpuDevice, ctx->device->retired_color_tiles, true);
 	deferred_free_advance(ctx);   // idle 后 fence 必已完成，可安全释放队列中的纹理
 }
 
@@ -2470,6 +2476,8 @@ void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* c, const glm:
 	pipelinestate_p_internal* pipe = get_geom_pipeline(fbo->ctx, &c->state);
 	if (pipe && pipe->pipeline) {
 		SDL_BindGPUGraphicsPipeline(pass, pipe->pipeline);
+		if (c->state.flags & ovg_color_tile_clip)
+			SDL_SetGPUStencilReference(pass, STENCIL_CLIP_BIT);
 	}
 	bind_vbo_cached(fbo->ctx, pass, c->v_offset ? offset.y : offset.x);
 	bind_ibo_cached(fbo->ctx, pass, offset.z);
@@ -2478,11 +2486,13 @@ void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* c, const glm:
 	SDL_GPUTextureSamplerBinding binding = { .texture = fbo->ctx->device->emptyTexture->texture,	.sampler = fbo->ctx->device->emptyTexture->sampler, };
 	if (c->texture) {
 		auto texid = (vg_image_t*)c->texture;
-		auto it = fbo->ctx->textures.find(texid->id);
-		if (it != fbo->ctx->textures.end() && it->second)
-		{
-			binding.texture = it->second->texture;
-			binding.sampler = it->second->sampler;
+		auto* ctx = fbo->ctx;
+		if (!ctx->color_tiles.bind(texid, binding)) {
+			const auto it = ctx->textures.find(texid->id);
+			if (it != ctx->textures.end() && it->second) {
+				binding.texture = it->second->texture;
+				binding.sampler = it->second->sampler;
+			}
 		}
 	}
 	SDL_BindGPUFragmentSamplers(pass, 0, &binding, 1);
@@ -2794,6 +2804,12 @@ int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd)
 	for (size_t i = 0; i < kd->image_desc_count; i++)
 	{
 		auto it = kd->image_desc[i];
+		if (it->idx == ovg_color_tile_tag) {
+			if (auto tile = ovg_find_color_tile(it->img)) {
+				ctx->color_tiles.prepare(ctx->device->gpuDevice, cmd, ctx->device->retired_color_tiles, tile);
+				continue;
+			}
+		}
 		auto tex = ctx->textures[it->img->id];
 		// 原生纹理由 ovg_texture_fini_native 管理生命周期；image_update /
 		// image_destroy 不得覆盖或释放调用方的 SDL_GPUTexture。
@@ -3166,6 +3182,7 @@ void ovg_render_frame(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count)
 	ctx->fxStatEffects = 0;
 	ctx->fxStatRoiPixels = 0;
 	deferred_free_advance(ctx);   // 帧首尝试释放：此时 fence 为上一帧所提交，可能已完成
+	ctx->color_tiles.collect(ctx->device->gpuDevice, ctx->device->retired_color_tiles);
 	ctx->fxUsed.clear();
 	size_t total_vbo = 0;
 	size_t total_ibo = 0;
@@ -3291,6 +3308,7 @@ void ovg_render_frame(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count)
 	}
 	ctx->tex_free_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
 	ctx->currentCmdBuf = 0;
+	ctx->color_tiles.submitted(ctx->tex_free_fence != nullptr);
 	for (auto& s : ctx->fxUsed)
 		ctx->fxPending.push_back(s);
 	ctx->fxUsed.clear();
