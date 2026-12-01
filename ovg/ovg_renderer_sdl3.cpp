@@ -2043,9 +2043,10 @@ bool ovg_colr_target_eligible(vg_fbo_t* fbo, bool srgb_byte_blend) {
 }
 
 static bool ovg_render_frame_impl(ovg_ctx_t*, ovg_draw_data_t*, size_t,
-	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr);
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr, ovg_text_atlas_draw_counts* masks = nullptr);
 
-static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr) {
+static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr,
+	ovg_text_atlas_draw_counts* masks = nullptr) {
 	if (!data.fbo) return false;
 	auto* ctx = data.fbo->ctx;
 	if (ctx->currentCmdBuf || ctx->pass) return false;
@@ -2055,7 +2056,7 @@ static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_
 		~clear_scratch() { ctx->_fbo_data.clear(); ctx->_uploads.clear(); }
 	} clear{ctx};
 	if (atlas_canvas) ctx->scoped_atlases.begin_frame(destroy_texture);
-	const bool submitted = ovg_render_frame_impl(ctx, &data, 1, true, fail_upload, atlas_canvas);
+	const bool submitted = ovg_render_frame_impl(ctx, &data, 1, true, fail_upload, atlas_canvas, masks);
 	if (atlas_canvas) ctx->scoped_atlases.finish_frame(submitted);
 	return submitted;
 }
@@ -2091,7 +2092,8 @@ void ovg_colr_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
 }
 
 bool ovg_text_gradient_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
-	void (*draw)(void*, rvg_t*), void* user, bool enable_colr) {
+	void (*draw)(void*, rvg_t*), void* user, bool enable_colr, ovg_text_atlas_draw_counts* masks) {
+	if (masks) *masks = {};
 	if (!rvg || !draw) return false;
 
 	retained_offscreen_fbo retained(fbo);
@@ -2111,14 +2113,16 @@ bool ovg_text_gradient_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_ble
 		void (*draw)(void*, rvg_t*);
 		void* user;
 		rvg_t* canvas;
-	} cb{draw, user, rvg};
+		ovg_text_atlas_draw_counts* masks;
+	} cb{draw, user, rvg, masks};
 	return ovg_encode_text_gradient_frame(rvg, target, eligible, colr_eligible,
 		[](void* opaque, rvg_t* canvas) {
 			auto& cb = *static_cast<callbacks*>(opaque);
 			cb.draw(cb.user, canvas);
 		},
 		[](void* opaque, ovg_draw_data_t& data) {
-			return submit_offscreen_frame(data, false, static_cast<callbacks*>(opaque)->canvas);
+			auto& cb = *static_cast<callbacks*>(opaque);
+			return submit_offscreen_frame(data, false, cb.canvas, cb.masks);
 		}, &cb);
 }
 
@@ -2489,7 +2493,8 @@ static void draw_effect_quad(vg_fbo_t* fbo, SDL_GPURenderPass* pass, const fx_re
 	SDL_SetGPUScissor(pass, (clip && clip->w > 0 && clip->h > 0) ? clip : &full);
 }
 
-void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* c, SDL_Rect* cuclip, const glm::uvec2& offset, const fx_result_t* fx = nullptr)
+void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* c, SDL_Rect* cuclip, const glm::uvec2& offset,
+	const fx_result_t* fx, ovg_text_atlas_draw_counts* masks)
 {
 	push_constants_t pc = {};
 	auto t = c->state;
@@ -2597,6 +2602,10 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* c, SDL_Rect* cucli
 	case 0:
 	case 1:
 		draw_ct(pass, c);
+		if (masks && (pc.fsq_patternType & SRCTYPE_MASK) == ovg_text_atlas_linear) {
+			++masks->draws;
+			masks->indices += c->index.y;
+		}
 		if (fx && fx->tex && fx->mask && fx->mode == 1)
 			draw_effect_quad(fbo, pass, fx, cuclip);
 		break;
@@ -3386,7 +3395,7 @@ static void prepare_effect(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 }
 
 static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count,
-	bool scoped, bool fail_upload, rvg_t* atlas_canvas)
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas, ovg_text_atlas_draw_counts* masks)
 {
 	if (!ctx || !data || !count)return false;
 
@@ -3519,7 +3528,7 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 					it.vg.state->effect.type != VG_EFFECT_NONE &&
 					it.vg.ref >= 0 && (size_t)it.vg.ref < item.fx.size())
 					fx = &item.fx[(size_t)it.vg.ref];
-				draw_vg(fbo, pass, &it.vg, &cuClip, kd->vg_offset, fx);
+				draw_vg(fbo, pass, &it.vg, &cuClip, kd->vg_offset, fx, masks);
 			}
 			break;
 			case cmd_type_e::DRAW_GEOM:

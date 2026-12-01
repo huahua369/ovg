@@ -29,6 +29,7 @@ struct ovg_text_gradient_test_options {
     bool fail_publish{};
     unsigned frame_glyph_limit{};
     size_t glyph_vertex_limit{};
+    bool split_atlas_batches{}; // Pixel oracle: submit one mask glyph per draw.
 };
 
 // Draw on an OVG command canvas (new_ctx_cb). Inputs are borrowed for the call
@@ -42,10 +43,15 @@ void ovg_add_text_gradient(rvg_t*, text_st_t*, text_style_t*, text_box_rt*, cons
 // target still submits the frame, without O3. The callback must not reenter a
 // renderer or clear the canvas. Keep the canvas, backend context/device alive.
 // Explicit O2 opt-in is separate from O3 eligibility.
+// Optional test sink counts actual mask draws/indices recorded by the backend,
+// not prepared glyphs. Use the counts only when the frame submits successfully.
+struct ovg_text_atlas_draw_counts {
+    size_t draws{}, indices{};
+};
 bool ovg_text_gradient_render_sdl3(rvg_t*, vg_fbo_t*, bool srgb_byte_blend,
-    void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false);
+    void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false, ovg_text_atlas_draw_counts* = nullptr);
 bool vgpu_text_gradient_render_sdl3(rvg_t*, vg_fbo_t*, bool srgb_byte_blend,
-    void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false);
+    void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false, ovg_text_atlas_draw_counts* = nullptr);
 
 // Opt-in O3 benchmark instrumentation, not an installed API. Counts primary
 // render-pass draws (not effect passes); the benchmark supplies only text.

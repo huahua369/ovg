@@ -7927,6 +7927,7 @@ struct text_gradient_draw {
 	const ovg_text_gradient_test_options* test;
 	frame_paint* paint = nullptr;
 	frame_mask* mask = nullptr;
+	bool mask_batch_open = false;
 	bool prefer_atlas_alpha = false;
 	hb_font_t* checked_font = nullptr;
 	bool checked_font_supported = false;
@@ -7984,10 +7985,14 @@ struct text_gradient_draw {
 		auto* page = static_cast<ovg_image_data*>(cmd.entry->atlas_img);
 		if (page->format != 1 || !page->data || page->width <= 0 || page->height <= 0) return false;
 		try {
-			if (!reserve_text_geometry(dc, 4, 6, 1) || !retain_text_atlas(*dc, *cmd.entry)) return false;
-			queue_text_atlas(*dc, *page, [dc](auto* img, auto* desc) { dc->image_update(img, desc); });
-			const auto& desc = dc->_images.at(page);
-			if (desc.idx != ovg_scoped_atlas_tag || desc.is_destroy) return false;
+			const bool extend = mask_batch_open && mask->brush.page == page && !(test && test->split_atlas_batches);
+			if (!reserve_text_geometry(dc, 4, 6, extend ? 0 : 1)) return false;
+			if (!extend) {
+				if (!retain_text_atlas(*dc, *cmd.entry)) return false;
+				queue_text_atlas(*dc, *page, [dc](auto* img, auto* desc) { dc->image_update(img, desc); });
+				const auto& desc = dc->_images.at(page);
+				if (desc.idx != ovg_scoped_atlas_tag || desc.is_destroy) return false;
+			}
 			if (!mask || mask->brush.page != page) {
 				auto* p = static_cast<frame_mask*>(dc->mac.allocate(sizeof(frame_mask), alignof(frame_mask)));
 				if (!p) return false;
@@ -8008,19 +8013,29 @@ struct text_gradient_draw {
 			const float x = cmd.pos.x + cmd.entry->offset.x, y = cmd.pos.y - cmd.entry->offset.y;
 			const auto r = cmd.uv_rect;
 			const auto vb = static_cast<int>(dc->_vertex.size()), ib = static_cast<int>(dc->_indices.size());
+			const auto base = extend ? static_cast<uint32_t>(dc->cmdlist.back().vg.vertex.y) : 0u;
 			dc->_vertex.insert(dc->_vertex.end(), {
 				{{x,y}, {r.x,r.y}, 0xffffffffu},
 				{{x+cmd.size.x,y}, {r.z,r.y}, 0xffffffffu},
 				{{x+cmd.size.x,y+cmd.size.y}, {r.z,r.w}, 0xffffffffu},
 				{{x,y+cmd.size.y}, {r.x,r.w}, 0xffffffffu}});
-			dc->_indices.insert(dc->_indices.end(), {0u,1u,2u,0u,2u,3u});
-			dc->cmdlist.push_back({.vg = {.full_screen_quad = -1, .vertex = {vb,4}, .index = {ib,6},
-				.state = &mask->state, .type = 0, .ref = -1}});
+			// Vulkan blends primitives in index order. Do not reorder quads,
+			// including when adjacent glyphs overlap.
+			dc->_indices.insert(dc->_indices.end(), {base,base+1,base+2,base,base+2,base+3});
+			if (extend) {
+				auto& batch = dc->cmdlist.back().vg;
+				batch.vertex.y += 4;
+				batch.index.y += 6;
+			} else {
+				dc->cmdlist.push_back({.vg = {.full_screen_quad = -1, .vertex = {vb,4}, .index = {ib,6},
+					.state = &mask->state, .type = 0, .ref = -1}});
+				++dc->gCount;
+			}
+			mask_batch_open = true;
 			++attempts;
 			++dc->text_gradient_attempts;
 			dc->text_gradient_vertices += 4;
 			dc->text_gradient_indices += 6;
-			++dc->gCount;
 			if (test && test->stats) ++test->stats->atlas_glyphs;
 			return true;
 		} catch (const std::bad_alloc&) {
@@ -8110,10 +8125,18 @@ static void submit_text_glyphs(CB* cb, rvg_t* rvg, text_raster_cache& batches, c
 	for (size_t first = 0; first < cmds.size();) {
 		const auto& cmd = cmds[first];
 		size_t end = first + 1;
-		if (gradient && (cmd.type == glyph_draw_cmd::RASTER || cmd.type == glyph_draw_cmd::VECTOR) &&
-			(gradient->try_mask(dc, cmd) || gradient->try_glyph(dc, cmd))) {
-			first = end;
-			continue;
+		if (gradient) {
+			if (cmd.type == glyph_draw_cmd::RASTER && gradient->try_mask(dc, cmd)) {
+				first = end;
+				continue;
+			}
+			// Even a fallback that ultimately emits no triangles is a batch barrier.
+			gradient->mask_batch_open = false;
+			if ((cmd.type == glyph_draw_cmd::RASTER || cmd.type == glyph_draw_cmd::VECTOR) &&
+				gradient->try_glyph(dc, cmd)) {
+				first = end;
+				continue;
+			}
 		}
 		switch (cmd.type) {
 		case glyph_draw_cmd::RASTER:
