@@ -70,6 +70,7 @@
 
 #include "ovg.h"
 #include "ovg_fonts.h"
+#include "ovg_atlas_writes.h"
 #include "ovg_color_glyph.h"
 #include "ovg_colr_collect.h"
 #include <mutex>
@@ -1869,6 +1870,20 @@ static glyph_raster build_glyph_image_hb(vg_font* hp, uint32_t gid, int font_siz
 	}
 	return img;
 }
+namespace ovg {
+namespace {
+thread_local const scoped_atlas_writes* active_atlas_writes = nullptr;
+}
+scoped_atlas_writes::scoped_atlas_writes(callback report, void* user) noexcept
+    : report_(report), user_(user), prev_(active_atlas_writes) {
+    active_atlas_writes = this;
+}
+scoped_atlas_writes::~scoped_atlas_writes() { active_atlas_writes = prev_; }
+void scoped_atlas_writes::notify(ovg_image_data* page, int x, int y, int w, int h) noexcept {
+    if (auto* scope = active_atlas_writes; scope && scope->report_) scope->report_(scope->user_, page, x, y, w, h);
+}
+} // namespace ovg
+
 #if 1
 // 像素写入器：编译期选择，可被完全内联（原函数指针版本无法内联，逐像素一次间接调用）
 // put 返回 false 表示跳过不写入；row_copy=true 且无翻转/无 x 偏移时整行 memcpy
@@ -1961,6 +1976,7 @@ static void rgba_blit(
 			}
 		}
 	}
+	ovg::scoped_atlas_writes::notify(dst, d_x, d_y, copy_w, copy_h);
 }
 
 void rgba_copy2gray(ovg_image_data* dst, int x, int y, int w, int h,
