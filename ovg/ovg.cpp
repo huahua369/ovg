@@ -7313,6 +7313,32 @@ void get_sys_family(font_cache_cx* p) {
 }
 
 #ifdef OVG_FONT_H
+static bool retain_text_atlas(rvg_cx& dc, const glyph_atlas_entry& entry)
+{
+	if (dc.colr_atlases.contains(entry.atlas_img)) return true;
+	rvg_cx::retained_atlas atlas;
+	atlas.image = retain_glyph_atlas(entry, dc.text_gradient_frame ? &atlas.revision : nullptr);
+	if (!atlas.image) return false;
+	dc.colr_atlases.emplace(entry.atlas_img, std::move(atlas));
+	return true;
+}
+
+static void queue_text_atlas(rvg_cx& dc, ovg_image_data& img, auto update)
+{
+	const bool scoped_atlas = dc.text_gradient_frame && dc.colr_atlases.contains(&img);
+	if ((!scoped_atlas && !img.valid) || (dc.colr_frame_active && dc._images.contains(&img))) return;
+	vg_image_desc_t desc = {};
+	desc.width = desc.w = img.width;
+	desc.height = desc.h = img.height;
+	desc.format = VG_FORMAT_BGRA8;
+	desc.stride = desc.width * sizeof(int);
+	desc.pixels = img.data;
+	if (scoped_atlas) desc.idx = ovg_scoped_atlas_tag;
+	// An observed or dropped private frame must not swallow a pending upload.
+	if (!dc.colr_frame_active) img.valid = false;
+	update(&img, &desc);
+}
+
 // 位图字形按 atlas 合批。缓存只清长度、保留 capacity，
 // 因此连续帧/同一文本的多次提交（阴影、描边、主文本）不会反复分配顶点缓冲。
 void build_raster_batches(text_raster_cache& cache, std::span<const glyph_draw_cmd> cmds, bool has_color,
@@ -7332,11 +7358,7 @@ void build_raster_batches(text_raster_cache& cache, std::span<const glyph_draw_c
 		if (cmd.type != glyph_draw_cmd::RASTER)
 			continue;
 
-		if (private_frame && !private_frame->colr_atlases.contains(cmd.entry->atlas_img)) {
-			rvg_cx::retained_atlas atlas;
-			atlas.image = retain_glyph_atlas(*cmd.entry, private_frame->text_gradient_frame ? &atlas.revision : nullptr);
-			if (atlas.image) private_frame->colr_atlases.emplace(cmd.entry->atlas_img, std::move(atlas));
-		}
+		if (private_frame) retain_text_atlas(*private_frame, *cmd.entry);
 		auto& b = cache.get(cmd.entry->atlas_img, glyph_count);
 		uint16_t base = (uint16_t)(b.verts.size() / 2);
 
@@ -7381,25 +7403,7 @@ void submit_raster_batches(CB* cb, rvg_t* rvg, text_raster_cache& cache)
 			continue;
 
 		auto img = (ovg_image_data*)atlas_img;
-		vg_image_desc_t desc = {};
-		const bool scoped_atlas = dc->text_gradient_frame && dc->colr_atlases.contains(img);
-		if ((scoped_atlas || img->valid) && (!dc->colr_frame_active || !dc->_images.contains(img)))
-		{
-			desc.width = img->width;
-			desc.height = img->height;
-			desc.format = VG_FORMAT_BGRA8;
-			desc.stride = desc.width * sizeof(int);
-			desc.pixels = img->data;
-			desc.x = 0, desc.y = 0, desc.w = img->width, desc.h = img->height;		// 更新矩形区域
-			desc.is_copy = false;
-			if (scoped_atlas) desc.idx = ovg_scoped_atlas_tag;
-			// An observed or dropped private frame must not swallow a
-			// pending upload. The real consumer acknowledges it later.
-			if (!dc->colr_frame_active) img->valid = false;
-			//std::string fn = "temp/font_pack_ovg.png";
-			//write_png_bgra(fn.c_str(), (uint8_t*)img->data, img->width, img->height);
-			cb->image_update(rvg, img, &desc);
-		}
+		queue_text_atlas(*dc, *img, [cb,rvg](auto* page, auto* desc) { cb->image_update(rvg, page, desc); });
 		cb->add_geometry(
 			rvg, img,
 			b.verts.data(), sizeof(float) * 2,
@@ -7781,7 +7785,7 @@ static void submit_color_glyph(CB* cb, rvg_t* rvg, const glyph_draw_cmd& cmd)
 	dc->gps.curState = state;
 }
 
-static bool reserve_text_mesh(rvg_cx* dc, const ovg_colr::mesh& mesh)
+static bool reserve_text_geometry(rvg_cx* dc, size_t vertices, size_t indices, size_t draws)
 {
 	const auto reserve = [](auto& buffer, size_t extra) {
 		const size_t limit = std::min(size_t(INT_MAX), buffer.max_size());
@@ -7791,8 +7795,12 @@ static bool reserve_text_mesh(rvg_cx* dc, const ovg_colr::mesh& mesh)
 			buffer.reserve(std::min(limit, std::max(needed, buffer.capacity() + buffer.capacity()/2)));
 		return true;
 	};
-	return reserve(dc->_vertex, mesh.vertices.size()) && reserve(dc->_indices, mesh.indices.size()) &&
-		reserve(dc->cmdlist, mesh.layers.size());
+	return reserve(dc->_vertex, vertices) && reserve(dc->_indices, indices) && reserve(dc->cmdlist, draws);
+}
+
+static bool reserve_text_mesh(rvg_cx* dc, const ovg_colr::mesh& mesh)
+{
+	return reserve_text_geometry(dc, mesh.vertices.size(), mesh.indices.size(), mesh.layers.size());
 }
 
 static void append_text_mesh(rvg_cx* dc, const ovg_colr::mesh& mesh, auto state_for_layer)
@@ -7909,6 +7917,7 @@ struct text_gradient_draw {
 	static constexpr unsigned max_attempts = 256, frame_attempts = 4096;
 	static constexpr size_t frame_vertices = 262144, frame_indices = 1048576;
 	struct frame_paint { vg_state_save_t state; pat_act brush; };
+	struct frame_mask { vg_state_save_t state; vg_pattern_t pattern; ovg_text_atlas_paint brush; };
 
 	ovg_colr::mesh mesh;
 	ovg_colr::text_mesh_workspace workspace;
@@ -7917,6 +7926,8 @@ struct text_gradient_draw {
 	glm::dvec3 t_from_device{};
 	const ovg_text_gradient_test_options* test;
 	frame_paint* paint = nullptr;
+	frame_mask* mask = nullptr;
+	bool prefer_atlas_alpha = false;
 	hb_font_t* checked_font = nullptr;
 	bool checked_font_supported = false;
 	unsigned attempts = 0;
@@ -7942,6 +7953,7 @@ struct text_gradient_draw {
 		t_from_device = glm::transpose(glm::inverse(device_from_text)) * glm::dvec3(t, -glm::dot(t, start));
 		if (!std::isfinite(t_from_device.x) || !std::isfinite(t_from_device.y) || !std::isfinite(t_from_device.z))
 			return false;
+		prefer_atlas_alpha = input.prefer_atlas_alpha;
 		brush.type = ovg_colr_linear;
 		brush.count = static_cast<int>(input.stops.size());
 		const float alpha = float(run._st.color >> 24) / 255.f;
@@ -7950,6 +7962,70 @@ struct text_gradient_draw {
 			brush.colors[i] = ovg_colr::linear_premultiplied_stop(input.stops[i].color, alpha);
 		}
 		return true;
+	}
+
+	bool try_mask(rvg_cx* dc, const glyph_draw_cmd& cmd)
+	{
+		constexpr int max_mask_ppem = 128;
+		if (!prefer_atlas_alpha || cmd.fontsize > max_mask_ppem || !ovg_is_gray_atlas_glyph(cmd) ||
+			!(cmd.size.x > 0 && cmd.size.y > 0) ||
+			attempts >= max_attempts || dc->text_gradient_attempts >= frame_attempts ||
+			dc->text_gradient_vertices > frame_vertices - 4 || dc->text_gradient_indices > frame_indices - 6 ||
+			(test && (test->glyph_limit || test->frame_glyph_limit || test->glyph_vertex_limit || test->fail_publish)))
+			return false;
+		if (checked_font != cmd.entry->font) {
+			checked_font = cmd.entry->font;
+			checked_font_supported = static_monochrome_outlines(checked_font);
+		}
+		if (!checked_font_supported) return false;
+		const auto affine = glm::vec3(t_from_device);
+		if (!std::isfinite(affine.x) || !std::isfinite(affine.y) || !std::isfinite(affine.z)) return false;
+
+		auto* page = static_cast<ovg_image_data*>(cmd.entry->atlas_img);
+		if (page->format != 1 || !page->data || page->width <= 0 || page->height <= 0) return false;
+		try {
+			if (!reserve_text_geometry(dc, 4, 6, 1) || !retain_text_atlas(*dc, *cmd.entry)) return false;
+			queue_text_atlas(*dc, *page, [dc](auto* img, auto* desc) { dc->image_update(img, desc); });
+			const auto& desc = dc->_images.at(page);
+			if (desc.idx != ovg_scoped_atlas_tag || desc.is_destroy) return false;
+			if (!mask || mask->brush.page != page) {
+				auto* p = static_cast<frame_mask*>(dc->mac.allocate(sizeof(frame_mask), alignof(frame_mask)));
+				if (!p) return false;
+				mask = std::construct_at(p);
+				mask->state = *dc->st;
+				mask->state.dashes = nullptr;
+				mask->state.dashCount = 0;
+				mask->state.curFillRule = VG_FILL_RULE_NON_ZERO;
+				mask->state.pushConsts.fsq_patternType = ovg_text_atlas_linear;
+				mask->state.pattern = &mask->pattern;
+				mask->pattern.type = VG_PATTERN_TYPE_LINEAR;
+				mask->pattern.data = static_cast<vg_gradient_t*>(&mask->brush);
+				static_cast<vg_gradient_t&>(mask->brush) = brush;
+				mask->brush.type = ovg_text_atlas_linear;
+				mask->brush.cp[0] = glm::vec4(affine, 0);
+				mask->brush.page = page;
+			}
+			const float x = cmd.pos.x + cmd.entry->offset.x, y = cmd.pos.y - cmd.entry->offset.y;
+			const auto r = cmd.uv_rect;
+			const auto vb = static_cast<int>(dc->_vertex.size()), ib = static_cast<int>(dc->_indices.size());
+			dc->_vertex.insert(dc->_vertex.end(), {
+				{{x,y}, {r.x,r.y}, 0xffffffffu},
+				{{x+cmd.size.x,y}, {r.z,r.y}, 0xffffffffu},
+				{{x+cmd.size.x,y+cmd.size.y}, {r.z,r.w}, 0xffffffffu},
+				{{x,y+cmd.size.y}, {r.x,r.w}, 0xffffffffu}});
+			dc->_indices.insert(dc->_indices.end(), {0u,1u,2u,0u,2u,3u});
+			dc->cmdlist.push_back({.vg = {.full_screen_quad = -1, .vertex = {vb,4}, .index = {ib,6},
+				.state = &mask->state, .type = 0, .ref = -1}});
+			++attempts;
+			++dc->text_gradient_attempts;
+			dc->text_gradient_vertices += 4;
+			dc->text_gradient_indices += 6;
+			++dc->gCount;
+			if (test && test->stats) ++test->stats->atlas_glyphs;
+			return true;
+		} catch (const std::bad_alloc&) {
+			return false;
+		}
 	}
 
 	bool try_glyph(rvg_cx* dc, const glyph_draw_cmd& cmd)
@@ -8035,7 +8111,7 @@ static void submit_text_glyphs(CB* cb, rvg_t* rvg, text_raster_cache& batches, c
 		const auto& cmd = cmds[first];
 		size_t end = first + 1;
 		if (gradient && (cmd.type == glyph_draw_cmd::RASTER || cmd.type == glyph_draw_cmd::VECTOR) &&
-			gradient->try_glyph(dc, cmd)) {
+			(gradient->try_mask(dc, cmd) || gradient->try_glyph(dc, cmd))) {
 			first = end;
 			continue;
 		}

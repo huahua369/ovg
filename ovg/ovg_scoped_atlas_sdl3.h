@@ -76,6 +76,19 @@ public:
 		return it != pages.end() && it->second.referenced ? &it->second : nullptr;
 	}
 
+	bool text_masks_ready(const ovg_draw_data_t& data) const {
+		for (size_t i = 0; i < data.count; ++i) {
+			const auto& command = data.d[i];
+			if (command.vg.stype != DRAW_VG) continue;
+			const auto* key = ovg_text_atlas_page(command.vg);
+			if (!key) continue;
+			const auto* p = find(key);
+			if (!p || p->upload_pending || !p->texture || !p->texture->texture || !p->texture->sampler)
+				return SDL_SetError("Required text coverage atlas page is not ready");
+		}
+		return true;
+	}
+
 	void finish_frame(bool submitted) {
 		if (!submitted) return;
 		for (auto& [image, p] : pages)

@@ -2586,6 +2586,23 @@ std::shared_ptr<ovg_image_data> retain_glyph_atlas(const glyph_atlas_entry& entr
 	return cache ? cache->image_cache.retain(entry.atlas_img, revision) : nullptr;
 }
 
+bool ovg_is_gray_atlas_glyph(const glyph_draw_cmd& cmd)
+{
+	const auto* e = cmd.entry;
+	if (cmd.type != glyph_draw_cmd::RASTER || !e || !e->atlas_img || !e->font || e->colr || e->has_color ||
+		cmd.fontsize <= 0 || cmd.fontsize > UINT16_MAX || !cmd.gid) return false;
+	const auto* cache = static_cast<const font_cache_cx*>(hb_font_get_user_data(e->font, &g_font_cache_key));
+	const auto* face = static_cast<const FontStyle*>(hb_font_get_user_data(e->font, &fontStyleKey));
+	if (!cache || !face) return false;
+	font_cache_cx::glyph_key key{};
+	key.s.k = {static_cast<uint16_t>(face->id), static_cast<uint16_t>(cmd.fontsize)};
+	key.s.glyph_index = cmd.gid;
+	const auto found = cache->glyph_cache.find(key.v);
+	// An LCD glyph can have has_color == false. Check the actual entry, not
+	// the current min_subpixel (a shaped run can be reused from cache).
+	return found != cache->glyph_cache.end() && &found->second == e;
+}
+
 stb_packer* image_cache_cx::get_last_packer(bool isnew)
 {
 	if (_packer.empty() || isnew)
@@ -3047,6 +3064,7 @@ void vg_text_run_cx::populate_draw_list(text_draw_list& list, float origin_x, fl
 			}
 			else if (e->atlas_img) {
 				list.cmds.push_back(glyph_atlas_draw(e, x, y, color, _fontsize));
+				list.cmds.back().gid = g.glyph_id;
 			}
 			pen_x += g.x_advance;
 		}

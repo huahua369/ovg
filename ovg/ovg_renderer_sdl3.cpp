@@ -2542,12 +2542,17 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* c, SDL_Rect* cucli
 			key.src = src;
 			key.frame = (uint32_t)fbo->ctx->fxFrame;
 			key.type = (int)t->pattern->type;
-			const bool colr = key.type == vg_pattern_type_t::VG_PATTERN_TYPE_LINEAR &&
-				src->type == ovg_colr_linear;
-			if (colr) {
-				// Affine t is in UV.x; the uploaded color line is independent of both matrices.
-				key.type = ovg_colr_linear;
-				pc.fsq_patternType = (pc.fsq_patternType & FULLSCREEN_BIT) | ovg_colr_linear;
+			const auto* page = ovg_text_atlas_page(*c);
+			const bool line = page || (key.type == vg_pattern_type_t::VG_PATTERN_TYPE_LINEAR &&
+				src->type == ovg_colr_linear);
+			if (line) {
+				key.type = src->type;
+				pc.fsq_patternType = (pc.fsq_patternType & FULLSCREEN_BIT) | src->type;
+				if (page) {
+					const auto* atlas = fbo->ctx->scoped_atlases.find(page);
+					if (!atlas || atlas->upload_pending) return;
+					binding = {atlas->texture->texture, atlas->texture->sampler};
+				}
 			}
 			else {
 				key.hasMatrix = t->pattern->hasMatrix;
@@ -2555,7 +2560,7 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* c, SDL_Rect* cucli
 				key.vmat = pc.mat;
 			}
 			if (fbo->ctx->gradDirty || !(fbo->ctx->gradKey == key)) {
-				if (colr) {
+				if (line) {
 					SDL_PushGPUFragmentUniformData(fbo->cmd, 0, src, sizeof(*src));
 				}
 				else {
@@ -2969,9 +2974,9 @@ void deferred_free_advance(ovg_ctx_t* r) {
 }
 
 static int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd,
-	bool scoped, bool fail_upload, rvg_t* atlas_canvas) {
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas, bool atlas_only) {
 	int errornum = 0;
-	for (size_t y = 0; y < kd->pipeinfo_count; y++)
+	for (size_t y = 0; !atlas_only && y < kd->pipeinfo_count; y++)
 	{
 		auto it = kd->pipeinfo + y;
 		if (it)
@@ -2990,7 +2995,9 @@ static int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data
 	for (size_t i = 0; i < kd->image_desc_count; i++)
 	{
 		auto it = kd->image_desc[i];
-		if (atlas_canvas && it->idx == ovg_scoped_atlas_tag) {
+		const bool private_atlas = atlas_canvas && it->idx == ovg_scoped_atlas_tag;
+		if (atlas_only != private_atlas) continue;
+		if (private_atlas) {
 			const auto format = static_cast<vg_format_t>(it->format);
 			auto* page = ctx->scoped_atlases.prepare(atlas_canvas, *it, vg_to_sdl_format(format),
 				format_bpp(format), [ctx](int w, int h, SDL_GPUTextureFormat fmt) {
@@ -3416,7 +3423,16 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 		total_ibo += data[i].i_count * sizeof(uint32_t);
 		total_ibo += data[i].ig_count * sizeof(uint32_t);
 		total_ssbo += data[i].instance_count * sizeof(glm::mat4);
-		errornum += build_devres(ctx, cmd, kd, scoped, fail_upload, atlas_canvas);
+		if (atlas_canvas) {
+			// Do not touch legacy images or O1 tiles when a required atlas cannot be uploaded.
+			build_devres(ctx, cmd, kd, scoped, fail_upload, atlas_canvas, true);
+			if (!ctx->scoped_atlases.text_masks_ready(*kd)) {
+				SDL_CancelGPUCommandBuffer(cmd);
+				ctx->currentCmdBuf = nullptr;
+				return false;
+			}
+		}
+		errornum += build_devres(ctx, cmd, kd, scoped, fail_upload, atlas_canvas, false);
 	}
 	if (tfb.empty()) {
 		SDL_CancelGPUCommandBuffer(cmd);

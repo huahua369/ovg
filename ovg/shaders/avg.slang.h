@@ -58,6 +58,7 @@ static const int MESH = 4;
 static const int RASTER_SOURCE = 5;
 static const int SWEEP = 6;
 static const int COLR_LINEAR = 7;  // Matches ovg_colr_linear in ovg_colr_gradient.h.
+static const int TEXT_ATLAS_LINEAR = 8;  // Matches ovg_text_atlas_linear in ovg_text_gradient.h.
 
 [shader("vertex")]
 VSOutput main(VSInput input)
@@ -343,6 +344,11 @@ float4 fragMain(VSOutput input)
 	float4 c;
 	if (input.PatType == COLR_LINEAR)
 		c = gpu_sample_colr_linear(input.UV.x);
+	else if (input.PatType == TEXT_ATLAS_LINEAR)
+	{
+		float t = dot(float3(input.pos.xy, 1.0), uboGrad.cp[0].xyz);
+		c = gpu_sample_colr_linear(t) * source.Sample(input.UV).a;
+	}
 	else
 		c = gpu_paint(input.pos.xy, input.Src, input.Mat, input.PatType);
 	c *= input.Opacity;

@@ -14,12 +14,14 @@ struct ovg_text_gradient_stop {
 struct ovg_text_gradient {
     vec2 start, end; // Normalized against the aligned paragraph rectangle.
     std::span<const ovg_text_gradient_stop> stops;
+    bool prefer_atlas_alpha{}; // Private opt-in; otherwise use the O3 mesh as before.
 };
 
 struct ovg_text_gradient_stats {
     size_t gradient_glyphs{}, fallback_glyphs{}; // Failed eligible glyphs, not untouched color glyphs.
     bool shaped{}; // Shape-cache miss for this call.
     size_t budget_failures{}, mesh_failures{}, publication_failures{};
+    size_t atlas_glyphs{};
 };
 struct ovg_text_gradient_test_options {
     ovg_text_gradient_stats* stats{};
@@ -77,3 +79,19 @@ struct ovg_scoped_atlas {
     uint64_t revision;
 };
 bool ovg_get_scoped_atlas(rvg_t*, vg_image_t*, ovg_scoped_atlas&);
+
+// Private payload, valid only during the existing synchronous O3 frame.
+inline constexpr int ovg_text_atlas_linear = 8;
+struct ovg_text_atlas_paint : vg_gradient_t {
+    vg_image_t* page{};
+};
+inline const vg_image_t* ovg_text_atlas_page(const vgcmd_t& cmd) {
+    if (!cmd.state || cmd.state->pushConsts.fsq_patternType != ovg_text_atlas_linear) return nullptr;
+    const auto* p = cmd.state->pattern;
+    if (!p || p->type != VG_PATTERN_TYPE_LINEAR || !p->data) return nullptr;
+    const auto* g = static_cast<const vg_gradient_t*>(p->data);
+    return g->type == ovg_text_atlas_linear ? static_cast<const ovg_text_atlas_paint*>(g)->page : nullptr;
+}
+
+struct glyph_draw_cmd;
+bool ovg_is_gray_atlas_glyph(const glyph_draw_cmd&);
