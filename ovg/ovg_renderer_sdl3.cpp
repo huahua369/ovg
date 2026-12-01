@@ -41,6 +41,8 @@ shader规则：
 #include <SDL3/SDL_gpu.h>
 #include "ovg_colr.h"
 #include "ovg_colr_sdl3.h"
+#include "ovg_scoped_atlas_sdl3.h"
+#include "ovg_text_gradient.h"
 
 #include <array>
 #include <map>
@@ -310,6 +312,7 @@ struct ovg_ctx_t {
 	OvgGpuBuffers* gpubuf = 0;
 	// 纹理管理
 	vg_unordered_map<uint32_t, sdl3gpu_texture*> textures;
+	ovg_sdl3_scoped_atlases<sdl3gpu_texture> scoped_atlases;
 	ovg_sdl3_color_tiles color_tiles;
 	// 释放列队
 	std::queue<sdl3gpu_texture*> texq;
@@ -1902,6 +1905,7 @@ ovg_ctx_t* new_ovgctx_sdl3(ovg_device_t* dev, SDL_GPUTextureFormat colorFormat, 
 void free_ovgctx_sdl3(ovg_ctx_t* ctx) {
 	if (!ctx) return;
 	ctx->color_tiles.close(ctx->device->gpuDevice, ctx->device->retired_color_tiles);
+	ctx->scoped_atlases.clear(destroy_texture);
 	// 释放 fence 与延迟销毁队列中的纹理
 	if (ctx->tex_free_fence) {
 		SDL_ReleaseGPUFence(ctx->device->gpuDevice, ctx->tex_free_fence);
@@ -1982,7 +1986,7 @@ SDL_GPUTexture* ovg_fbo_color_texture(vg_fbo_t* fbo) {
 	return nullptr;
 }
 
-static bool colr_offscreen_bound(const vg_fbo_t* fbo) {
+static bool offscreen_bound(const vg_fbo_t* fbo) {
 	if (!fbo || fbo->window || fbo->swapchain || !fbo->width || !fbo->height ||
 		!fbo->ctx || !fbo->ctx->device || fbo->ctx->currentCmdBuf || fbo->ctx->pass)
 		return false;
@@ -2002,42 +2006,73 @@ static bool colr_offscreen_bound(const vg_fbo_t* fbo) {
 			matches(fbo->colorTexMS, ctx->colorFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, ctx->samples));
 }
 
-static bool colr_pipelines_ready(const ovg_ctx_t* ctx) {
+namespace {
+struct retained_offscreen_fbo {
+	explicit retained_offscreen_fbo(const vg_fbo_t* fbo) {
+		if (!offscreen_bound(fbo))
+			return;
+		value = *fbo;
+		for (auto* tex : {value.colorTex, value.colorTexMS, value.depthStencilTex})
+			if (tex) ++tex->references;
+	}
+	~retained_offscreen_fbo() { free_vgfbo_sdl3(&value); }
+	retained_offscreen_fbo(const retained_offscreen_fbo&) = delete;
+	retained_offscreen_fbo& operator=(const retained_offscreen_fbo&) = delete;
+	vg_fbo_t* get() { return value.ctx ? &value : nullptr; }
+
+private:
+	vg_fbo_t value = {};
+};
+}
+
+static bool vg_pipelines_ready(const ovg_ctx_t* ctx) {
 	// OVER tests the stencil bit written by the normal clip/reset commands.
 	return ctx->pipeOVER && ctx->pipeClipping && ctx->pipeStencilClear;
 }
 
-bool ovg_colr_target_eligible(vg_fbo_t* fbo, bool srgb_byte_blend) {
-	// With MSAA the pass renders to colorTexMS, and colorTex is the resolve.
-	return srgb_byte_blend && colr_offscreen_bound(fbo) && colr_pipelines_ready(fbo->ctx) &&
-		fbo->colorTex->format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM &&
-		(fbo->depthStencilTex->format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT ||
-			fbo->depthStencilTex->format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT);
+static bool has_stencil_format(const vg_fbo_t* fbo) {
+	return fbo->depthStencilTex->format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT ||
+		fbo->depthStencilTex->format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
 }
 
-static bool ovg_render_frame_impl(ovg_ctx_t*, ovg_draw_data_t*, size_t, bool scoped, bool fail_upload);
+bool ovg_colr_target_eligible(vg_fbo_t* fbo, bool srgb_byte_blend) {
+	// With MSAA the pass renders to colorTexMS, and colorTex is the resolve.
+	return srgb_byte_blend && offscreen_bound(fbo) && vg_pipelines_ready(fbo->ctx) &&
+		fbo->colorTex->format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM &&
+		has_stencil_format(fbo);
+}
+
+static bool ovg_render_frame_impl(ovg_ctx_t*, ovg_draw_data_t*, size_t,
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas = nullptr);
+
+static bool submit_offscreen_frame(ovg_draw_data_t& data, bool fail_upload, rvg_t* atlas_canvas = nullptr) {
+	if (!data.fbo) return false;
+	auto* ctx = data.fbo->ctx;
+	if (ctx->currentCmdBuf || ctx->pass) return false;
+	// Do not retain pointers to the stack FBO or the frame's upload descriptors.
+	struct clear_scratch {
+		ovg_ctx_t* ctx;
+		~clear_scratch() { ctx->_fbo_data.clear(); ctx->_uploads.clear(); }
+	} clear{ctx};
+	if (atlas_canvas) ctx->scoped_atlases.begin_frame(destroy_texture);
+	const bool submitted = ovg_render_frame_impl(ctx, &data, 1, true, fail_upload, atlas_canvas);
+	if (atlas_canvas) ctx->scoped_atlases.finish_frame(submitted);
+	return submitted;
+}
 
 void ovg_colr_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
 	void (*draw)(void*, rvg_t*), void* user, const ovg_colr_sdl3_observer* observer) {
 	if (!rvg || !draw) return;
 
-	struct retained_fbo {
-		vg_fbo_t value = {};
-		~retained_fbo() { free_vgfbo_sdl3(&value); }
-	} retained;
-	if (colr_offscreen_bound(fbo)) {
-		retained.value = *fbo;
-		for (auto* tex : {retained.value.colorTex, retained.value.colorTexMS, retained.value.depthStencilTex})
-			if (tex) ++tex->references;
-	}
-	auto* target = retained.value.ctx ? &retained.value : nullptr;
+	retained_offscreen_fbo retained(fbo);
+	auto* target = retained.get();
 	struct callbacks {
 		void (*draw)(void*, rvg_t*);
 		void* user;
 		ovg_colr_sdl3_observer observer;
 		bool submit;
 	} cb{draw, user, observer ? *observer : ovg_colr_sdl3_observer{},
-		target && colr_pipelines_ready(target->ctx)};
+		target && vg_pipelines_ready(target->ctx)};
 	ovg_colr_encode_frame(rvg, target, ovg_colr_target_eligible(target, srgb_byte_blend),
 		[](void* opaque, rvg_t* canvas) {
 			auto& cb = *static_cast<callbacks*>(opaque);
@@ -2050,16 +2085,41 @@ void ovg_colr_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
 				return false;
 			}
 			if (!cb.submit) return false;
-			auto* ctx = data.fbo->ctx;
-			if (ctx->currentCmdBuf || ctx->pass) return false;
-			// Do not retain pointers to the stack FBO or the frame's upload descriptors.
-			struct clear_scratch {
-				ovg_ctx_t* ctx;
-				~clear_scratch() { ctx->_fbo_data.clear(); ctx->_uploads.clear(); }
-			} clear{ctx};
-			return ovg_render_frame_impl(ctx, &data, 1, true,
+			return submit_offscreen_frame(data,
 				cb.observer.options && cb.observer.options->fail_atlas_upload);
 		}, &cb, cb.observer.options);
+}
+
+bool ovg_text_gradient_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
+	void (*draw)(void*, rvg_t*), void* user, bool enable_colr) {
+	if (!rvg || !draw) return false;
+
+	retained_offscreen_fbo retained(fbo);
+	auto* target = retained.get();
+	if (!target || target->cmd || !has_stencil_format(target)) return false;
+
+	auto* ctx = target->ctx;
+	const auto* empty = ctx->device->emptyTexture;
+	if (!vg_pipelines_ready(ctx) || !empty || !empty->texture || !empty->sampler) return false;
+
+	const char* driver = SDL_GetGPUDeviceDriver(ctx->device->gpuDevice);
+	const bool eligible = srgb_byte_blend && driver && std::strcmp(driver, "vulkan") == 0 &&
+		ctx->samples == SDL_GPU_SAMPLECOUNT_1 &&
+		target->colorTex->format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+	const bool colr_eligible = enable_colr && ovg_colr_target_eligible(target, srgb_byte_blend);
+	struct callbacks {
+		void (*draw)(void*, rvg_t*);
+		void* user;
+		rvg_t* canvas;
+	} cb{draw, user, rvg};
+	return ovg_encode_text_gradient_frame(rvg, target, eligible, colr_eligible,
+		[](void* opaque, rvg_t* canvas) {
+			auto& cb = *static_cast<callbacks*>(opaque);
+			cb.draw(cb.user, canvas);
+		},
+		[](void* opaque, ovg_draw_data_t& data) {
+			return submit_offscreen_frame(data, false, static_cast<callbacks*>(opaque)->canvas);
+		}, &cb);
 }
 
 void free_vgfbo_sdl3(vg_fbo_t* fbo) {
@@ -2576,9 +2636,15 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* c, SDL_Rect* cucli
 	}
 }
 
-void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* c, const glm::uvec3& offset)
+static void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* c,
+	const glm::uvec3& offset, bool scoped_atlas)
 {
 	if (!c)return;
+	auto* ctx = fbo->ctx;
+	auto* image = static_cast<vg_image_t*>(c->texture);
+	const auto* atlas = scoped_atlas && image ? ctx->scoped_atlases.find(image) : nullptr;
+	if (atlas && atlas->upload_pending)
+		return;
 	pipelinestate_p_internal* pipe = get_geom_pipeline(fbo->ctx, &c->state);
 	if (pipe && pipe->pipeline) {
 		SDL_BindGPUGraphicsPipeline(pass, pipe->pipeline);
@@ -2590,11 +2656,12 @@ void draw_geom(vg_fbo_t* fbo, SDL_GPURenderPass* pass, geom_cmd_t* c, const glm:
 	if (c->instance_count > 1)
 		fbo->ctx->gpubuf->bindSSBO(pass, true);
 	SDL_GPUTextureSamplerBinding binding = { .texture = fbo->ctx->device->emptyTexture->texture,	.sampler = fbo->ctx->device->emptyTexture->sampler, };
-	if (c->texture) {
-		auto texid = (vg_image_t*)c->texture;
-		auto* ctx = fbo->ctx;
-		if (!ctx->color_tiles.bind(texid, binding)) {
-			const auto it = ctx->textures.find(texid->id);
+	if (atlas) {
+		binding = {atlas->texture->texture, atlas->texture->sampler};
+	}
+	else if (image) {
+		if (!ctx->color_tiles.bind(image, binding)) {
+			const auto it = ctx->textures.find(image->id);
 			if (it != ctx->textures.end() && it->second) {
 				binding.texture = it->second->texture;
 				binding.sampler = it->second->sampler;
@@ -2901,7 +2968,8 @@ void deferred_free_advance(ovg_ctx_t* r) {
 	recycle_fx_sets(r);
 }
 
-int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd, bool scoped, bool fail_upload) {
+static int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd,
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas) {
 	int errornum = 0;
 	for (size_t y = 0; y < kd->pipeinfo_count; y++)
 	{
@@ -2922,6 +2990,31 @@ int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd,
 	for (size_t i = 0; i < kd->image_desc_count; i++)
 	{
 		auto it = kd->image_desc[i];
+		if (atlas_canvas && it->idx == ovg_scoped_atlas_tag) {
+			const auto format = static_cast<vg_format_t>(it->format);
+			auto* page = ctx->scoped_atlases.prepare(atlas_canvas, *it, vg_to_sdl_format(format),
+				format_bpp(format), [ctx](int w, int h, SDL_GPUTextureFormat fmt) {
+					auto* tex = new_texture(ctx->device, fmt, w, h);
+					if (tex->texture)
+						create_sampler(tex, SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
+							SDL_GPU_SAMPLERMIPMAPMODE_NEAREST, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE);
+					if (tex->texture && tex->sampler) return tex;
+					destroy_texture(tex);
+					return static_cast<sdl3gpu_texture*>(nullptr);
+				}, destroy_texture);
+			if (page) {
+				upload_desc_t d = {};
+				d.pixels = it->pixels;
+				d.width = it->width;
+				d.height = it->height;
+				d.stride = it->stride;
+				d.format = format;
+				d.dst_texture = page->texture;
+				d.upload_pending = &page->upload_pending;
+				uploads.push_back(d);
+			}
+			continue;
+		}
 		if (it->idx == ovg_color_tile_tag) {
 			if (auto tile = ovg_find_color_tile(it->img)) {
 				ctx->color_tiles.prepare(ctx->device->gpuDevice, cmd, ctx->device->retired_color_tiles, tile);
@@ -3286,7 +3379,7 @@ static void prepare_effect(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 }
 
 static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count,
-	bool scoped, bool fail_upload)
+	bool scoped, bool fail_upload, rvg_t* atlas_canvas)
 {
 	if (!ctx || !data || !count)return false;
 
@@ -3323,7 +3416,7 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 		total_ibo += data[i].i_count * sizeof(uint32_t);
 		total_ibo += data[i].ig_count * sizeof(uint32_t);
 		total_ssbo += data[i].instance_count * sizeof(glm::mat4);
-		errornum += build_devres(ctx, cmd, kd, scoped, fail_upload);
+		errornum += build_devres(ctx, cmd, kd, scoped, fail_upload, atlas_canvas);
 	}
 	if (tfb.empty()) {
 		SDL_CancelGPUCommandBuffer(cmd);
@@ -3383,6 +3476,7 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 	vg_fbo_t* current_fbo = nullptr;
 
 	SDL_Rect cuClip = {};
+	bool pass_started = false;
 	for (size_t d = 0; d < tfb.size(); d++)
 	{
 		auto& item = tfb[d];
@@ -3397,6 +3491,7 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 		}
 		SDL_GPURenderPass* pass = ctx->pass;
 		if (!pass) continue;
+		pass_started = true;
 		for (size_t i = 0; i < kd->count; i++)
 		{
 			auto& it = kd->d[i];
@@ -3413,7 +3508,7 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 			break;
 			case cmd_type_e::DRAW_GEOM:
 			{
-				draw_geom(fbo, pass, &it.g, kd->geom_offset);
+				draw_geom(fbo, pass, &it.g, kd->geom_offset, atlas_canvas != nullptr);
 			}
 			break;
 			}
@@ -3432,7 +3527,7 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 	for (auto& s : ctx->fxUsed)
 		ctx->fxPending.push_back(s);
 	ctx->fxUsed.clear();
-	return ctx->tex_free_fence != nullptr;
+	return ctx->tex_free_fence && (!atlas_canvas || pass_started);
 }
 
 void ovg_render_frame(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count)

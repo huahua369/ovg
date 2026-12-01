@@ -2348,18 +2348,17 @@ void free_packer(packer_base* p)
 
 class stb_packer :public packer_base
 {
-	unsigned refs = 1; // Owning image_cache_cx plus any active private frames.
 public:
 	stbrp_context _ctx = {};
 	ovg_image_data img = {};
+	uint64_t revision = 0; // Monotonic for this page's lifetime.
 	std::vector<uint32_t> ptr;
 	std::vector<stbrp_node> _rpns;
 	std::vector<stbrp_rect> _scratch;   // 复用缓冲，避免每次 push_rect 堆分配
 public:
 	stb_packer() {}
 	~stb_packer() {}
-	void retain() { ++refs; }
-	void release() { if (--refs == 0) delete this; }
+	void mark_dirty() { img.valid = true; ++revision; }
 	ovg_image_data* get() {
 		return &img;
 	}
@@ -2373,7 +2372,7 @@ public:
 		img->format = 1;
 		img->width = width;
 		img->height = height;
-		img->valid = 1;
+		mark_dirty();
 		img->multiply = true;
 		img->stride = width * sizeof(uint32_t);
 		img->data = ptr.data();
@@ -2408,8 +2407,7 @@ public:
 			r->x = rct[i].x; r->y = rct[i].y;
 			t += stride;
 		}
-		auto img = get();
-		img->valid = 1;
+		mark_dirty();
 		return ret;
 	}
 	bool push_rect(const glm::ivec2& rc, glm::ivec2* pos)
@@ -2422,8 +2420,7 @@ public:
 		{
 			*pos = { rct->x,rct->y };
 		}
-		auto img = get();
-		img->valid = 1;
+		mark_dirty();
 		return ret;
 	}
 public:
@@ -2545,7 +2542,6 @@ ovg_image_data* image_cache_cx::push_cache_bitmap(hb_raster_image_t* img, glm::i
 				rgba_copy_bgra2rgba(dst, rx, ry, ext.width, ext.height, (uint32_t*)imgd, ext.stride, true);
 		}
 
-		dst->valid = 1; // 更新缓存标志
 	}
 	return pt->get();
 }
@@ -2553,42 +2549,37 @@ ovg_image_data* image_cache_cx::push_cache_bitmap(hb_raster_image_t* img, glm::i
 
 void image_cache_cx::clear()
 {
-	for (auto it : _packer)
-	{
-		if (it) it->release();
-	}
 	_packer.clear();
 	_data.clear();
 }
 
-std::shared_ptr<ovg_image_data> image_cache_cx::retain(vg_image_t* image) const
+std::shared_ptr<ovg_image_data> image_cache_cx::retain(vg_image_t* image, std::shared_ptr<const uint64_t>* revision) const
 {
-	for (auto* page : _packer) {
+	for (const auto& page : _packer) {
 		if (page->get() != image) continue;
-		page->retain();
-		return {page->get(), [page](ovg_image_data*) { page->release(); }};
+		if (revision) *revision = {page, &page->revision};
+		return {page, page->get()};
 	}
 	return {};
 }
 
-std::shared_ptr<ovg_image_data> retain_glyph_atlas(const glyph_atlas_entry& entry)
+std::shared_ptr<ovg_image_data> retain_glyph_atlas(const glyph_atlas_entry& entry, std::shared_ptr<const uint64_t>* revision)
 {
 	if (!entry.font || !entry.atlas_img) return {};
 	const auto* cache = static_cast<const font_cache_cx*>(hb_font_get_user_data(entry.font, &g_font_cache_key));
-	return cache ? cache->image_cache.retain(entry.atlas_img) : nullptr;
+	return cache ? cache->image_cache.retain(entry.atlas_img, revision) : nullptr;
 }
 
 stb_packer* image_cache_cx::get_last_packer(bool isnew)
 {
 	if (_packer.empty() || isnew)
 	{
-		auto p = new stb_packer();
-		if (!p)return 0;
+		auto p = std::make_shared<stb_packer>();
 		_packer.push_back(p);
 		p->init_target(width, height, 0);
 		_data.push_back(p->get());
 	}
-	return *_packer.rbegin();
+	return _packer.back().get();
 }
 
 void text_draw_list::clear() { cmds.clear(); has_color_fallback = false; candidate_cache = nullptr; }

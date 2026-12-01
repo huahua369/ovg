@@ -53,6 +53,7 @@
 #include <utility>
 #include <vector>
 #include <stack>
+#include "ovg_text_gradient.h"
 #if (__has_include(<tesselator.h>))
 #include <tesselator.h>
 #define VG_FILL_NZ_GLUTESS2
@@ -64,6 +65,7 @@
 #include "ovg_colr_mesh.h"
 #include "ovg_colr_gradient.h"
 #include <harfbuzz/hb.h> 
+#include <harfbuzz/hb-ot.h>
 #include <fontconfig/fontconfig.h>
 #endif
 
@@ -311,7 +313,7 @@ public:
 		}
 	};
 
-	vg_text_run_cx* get(text_st_t* p, text_style_t* ts, text_box_rt* box)
+	vg_text_run_cx* get(text_st_t* p, text_style_t* ts, text_box_rt* box, bool* shaped = nullptr)
 	{
 		if (!p || !p->text || !ts || !ts->family || ts->family->count <= 0) return nullptr;
 		if (_font_revision != font_list_revision) {
@@ -352,6 +354,7 @@ public:
 		std::unique_ptr<vg_text_run_cx> run(new vg_text_run_cx());
 		if (!run) return nullptr;
 		if (!new_text_run(run.get(), p, ts, box)) return nullptr;
+		if (shaped) *shaped = true;
 		auto inserted = _runs.emplace(key, std::move(run));
 		return inserted.first->second.get();
 	}
@@ -411,6 +414,7 @@ void free_canvas_cb(ovg_canvas_cb* p) {
 }
 
 
+struct text_gradient_draw;
 class ovg_ctx_cx :public ovg_ctx_cb
 {
 public:
@@ -424,6 +428,7 @@ public:
 
 	void submit_vector_glyphs_stroked(rvg_t* rvg, const text_draw_list* list, float stroke_width);
 	void submit_draw_list(rvg_t* rvg, const text_draw_list* list);
+	void submit_draw_list(rvg_t*, const text_draw_list*, text_gradient_draw*);
 private:
 
 };
@@ -2187,7 +2192,11 @@ struct rvg_cx :public rvg_t {
 	vg_map<vg_image_t*, vg_image_desc_t> _images;
 	vg_vector<vg_image_desc_t*> _images_up;
 	std::unordered_map<vg_image_t*, std::shared_ptr<ovg_color_tile>> color_tiles;
-	std::unordered_map<vg_image_t*, std::shared_ptr<ovg_image_data>> colr_atlases;
+	struct retained_atlas {
+		std::shared_ptr<ovg_image_data> image;
+		std::shared_ptr<const uint64_t> revision;
+	};
+	std::unordered_map<vg_image_t*, retained_atlas> colr_atlases;
 
 	// 23d
 	geom_primitive gps;
@@ -2204,6 +2213,11 @@ struct rvg_cx :public rvg_t {
 	// 录制快照：start_recording 时记录当前各 vector 的末尾位置，
 	// stop_recording 时将 [快照起点, 当前末尾) 区间深拷贝进 ovg_recording_t。
 	bool     _recording = false;
+	bool text_gradient_recording_rejected = false;
+	bool text_gradient_frame = false;
+	bool text_gradient_enabled = false;
+	unsigned text_gradient_attempts = 0;
+	size_t text_gradient_vertices = 0, text_gradient_indices = 0;
 	bool colr_frame_active = false;
 	bool colr_enabled = false;
 	const ovg_colr_test_options* colr_test = nullptr;
@@ -2287,6 +2301,8 @@ void rvg_cx::clear_all()
 	gCount = 0;
 	fxCount = 0;
 	text_glow_budget_drops = 0;
+	text_gradient_attempts = 0;
+	text_gradient_vertices = text_gradient_indices = 0;
 	mac.release();
 	_vertex.clear();
 	_indices.clear();
@@ -2311,6 +2327,7 @@ void rvg_cx::clear_all()
 	// 清空录制快照 — clear_all() 在帧边界调用，cmdlist/_vertex/_indices 都被清了，
 	// 此时旧的 _rec_start_* 索引已经失效，必须复位，否则 stop_recording 会越界读。
 	_recording = false;
+	text_gradient_recording_rejected = false;
 	_rec_start_cmd = _rec_start_vtx = _rec_start_idx = 0;
 }
 void rvg_cx::set_path(ovg_path_t* path0, vg_state_save_t* st0)
@@ -4687,22 +4704,26 @@ ovg_draw_data_t get_draw_list(rvg_t* p0)
 	return p && p->colr_frame_active ? ovg_draw_data_t{} : pack_draw_list(p);
 }
 
-void ovg_colr_encode_frame(rvg_t* rvg, vg_fbo_t* fbo, bool eligible,
+static bool encode_offscreen_text_frame(rvg_t* rvg, vg_fbo_t* fbo, bool colr_eligible, bool gradient_eligible, bool gradient_frame,
 	void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user,
 	const ovg_colr_test_options* test)
 {
 	auto* dc = static_cast<rvg_cx*>(rvg);
-	if (!dc || !draw || !consume || dc->colr_frame_active || dc->_recording || !dc->cmdlist.empty()) return;
+	if (!dc || !draw || !consume || dc->colr_frame_active || dc->_recording || !dc->cmdlist.empty()) return false;
 	if (test && test->result) *test->result = ovg_colr_result::none;
 	if (test && test->collected_layers) *test->collected_layers = 0;
 	dc->colr_frame_active = true;
-	dc->colr_enabled = fbo && eligible;
+	dc->colr_enabled = fbo && colr_eligible;
+	dc->text_gradient_frame = gradient_frame;
+	dc->text_gradient_enabled = fbo && gradient_eligible;
 	dc->colr_test = test;
 	dc->curClip = {};
 	struct release_frame {
 		rvg_cx* dc;
 		~release_frame() {
 			dc->colr_enabled = false;
+			dc->text_gradient_frame = false;
+			dc->text_gradient_enabled = false;
 			dc->colr_test = nullptr;
 			dc->clear_all();
 			dc->colr_frame_active = false;
@@ -4711,13 +4732,38 @@ void ovg_colr_encode_frame(rvg_t* rvg, vg_fbo_t* fbo, bool eligible,
 	draw(user, rvg);
 	auto data = pack_draw_list(dc);
 	data.fbo = fbo;
-	if (consume(user, data)) {
+	const bool submitted = consume(user, data);
+	if (submitted && !gradient_frame) {
 		for (const auto& [image, atlas] : dc->colr_atlases) {
 			const auto update = dc->_images.find(image);
-			if (update != dc->_images.end() && !update->second.dirty && update->second.pixels == atlas->data)
-				atlas->valid = false;
+			if (update != dc->_images.end() && !update->second.dirty && update->second.pixels == atlas.image->data)
+				atlas.image->valid = false;
 		}
 	}
+	return submitted;
+}
+
+void ovg_colr_encode_frame(rvg_t* rvg, vg_fbo_t* fbo, bool eligible,
+	void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user,
+	const ovg_colr_test_options* test)
+{
+	encode_offscreen_text_frame(rvg, fbo, eligible, false, false, draw, consume, user, test);
+}
+
+bool ovg_encode_text_gradient_frame(rvg_t* rvg, vg_fbo_t* fbo, bool eligible, bool colr_eligible,
+	void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user)
+{
+	return fbo && encode_offscreen_text_frame(rvg, fbo, colr_eligible, eligible, true, draw, consume, user, nullptr);
+}
+
+bool ovg_get_scoped_atlas(rvg_t* rvg, vg_image_t* image, ovg_scoped_atlas& out)
+{
+	auto* dc = static_cast<rvg_cx*>(rvg);
+	if (!dc || !dc->text_gradient_frame) return false;
+	const auto it = dc->colr_atlases.find(image);
+	if (it == dc->colr_atlases.end() || !it->second.revision) return false;
+	out = {it->second.image, *it->second.revision};
+	return true;
 }
 
 // cmd ctx
@@ -5360,6 +5406,7 @@ void vctx_start_recording(rvg_t* ctx0)
 	auto v = (rvg_cx*)ctx0;
 	if (!v) return;
 	v->_recording = true;
+	v->text_gradient_recording_rejected = false;
 	v->_rec_start_cmd = (uint32_t)v->cmdlist.size();
 	v->_rec_start_vtx = (uint32_t)v->_vertex.size();
 	v->_rec_start_idx = (uint32_t)v->_indices.size();
@@ -5370,6 +5417,7 @@ ovg_recording_t* vctx_stop_recording(rvg_t* ctx0, ovg_recording_t* pr)
 	auto v = (rvg_cx*)ctx0;
 	if (!v || !v->_recording) return nullptr;
 	v->_recording = false;
+	if (std::exchange(v->text_gradient_recording_rejected, false)) return nullptr;
 
 	// A display list does not own geometry vertices or image descriptors.
 	// Do not cache a dangling color-tile quad, or a raster atlas quad
@@ -7275,8 +7323,9 @@ void build_raster_batches(text_raster_cache& cache, std::span<const glyph_draw_c
 			continue;
 
 		if (private_frame && !private_frame->colr_atlases.contains(cmd.entry->atlas_img)) {
-			if (auto atlas = retain_glyph_atlas(*cmd.entry))
-				private_frame->colr_atlases.emplace(cmd.entry->atlas_img, std::move(atlas));
+			rvg_cx::retained_atlas atlas;
+			atlas.image = retain_glyph_atlas(*cmd.entry, private_frame->text_gradient_frame ? &atlas.revision : nullptr);
+			if (atlas.image) private_frame->colr_atlases.emplace(cmd.entry->atlas_img, std::move(atlas));
 		}
 		auto& b = cache.get(cmd.entry->atlas_img, glyph_count);
 		uint16_t base = (uint16_t)(b.verts.size() / 2);
@@ -7323,7 +7372,8 @@ void submit_raster_batches(CB* cb, rvg_t* rvg, text_raster_cache& cache)
 
 		auto img = (ovg_image_data*)atlas_img;
 		vg_image_desc_t desc = {};
-		if (img->valid && (!dc->colr_frame_active || !dc->_images.contains(img)))
+		const bool scoped_atlas = dc->text_gradient_frame && dc->colr_atlases.contains(img);
+		if ((scoped_atlas || img->valid) && (!dc->colr_frame_active || !dc->_images.contains(img)))
 		{
 			desc.width = img->width;
 			desc.height = img->height;
@@ -7332,6 +7382,7 @@ void submit_raster_batches(CB* cb, rvg_t* rvg, text_raster_cache& cache)
 			desc.pixels = img->data;
 			desc.x = 0, desc.y = 0, desc.w = img->width, desc.h = img->height;		// 更新矩形区域
 			desc.is_copy = false;
+			if (scoped_atlas) desc.idx = ovg_scoped_atlas_tag;
 			// An observed or dropped private frame must not swallow a
 			// pending upload. The real consumer acknowledges it later.
 			if (!dc->colr_frame_active) img->valid = false;
@@ -7443,7 +7494,7 @@ void submit_vector_cmds(ovg_ctx_cb* cb, rvg_t* rvg, std::span<const glyph_draw_c
 		cb->restore(rvg);
 }
 
-static bool text_glow_origin(const vg_text_run_cx& run, glm::vec2& origin)
+static bool text_glow_origin(const vg_text_run_cx& run, glm::vec2& origin, glm::dvec2* aligned = nullptr)
 {
 	const auto& ext = run.extents();
 	const auto& box = run._box;
@@ -7454,6 +7505,7 @@ static bool text_glow_origin(const vg_text_run_cx& run, glm::vec2& origin)
 	if (!(x >= INT_MIN && (double)x <= INT_MAX && y >= INT_MIN && (double)y <= INT_MAX))
 		return false;
 	// Snap the origin before adding the custom baseline, as in legacy text.
+	if (aligned) *aligned = glm::dvec2(int(x), int(y));
 	origin = { (float)(int)x, (float)((double)(int)y + box.baseline) };
 	return true;
 }
@@ -7719,6 +7771,34 @@ static void submit_color_glyph(CB* cb, rvg_t* rvg, const glyph_draw_cmd& cmd)
 	dc->gps.curState = state;
 }
 
+static bool reserve_text_mesh(rvg_cx* dc, const ovg_colr::mesh& mesh)
+{
+	const auto reserve = [](auto& buffer, size_t extra) {
+		const size_t limit = std::min(size_t(INT_MAX), buffer.max_size());
+		if (buffer.size() > limit || extra > limit - buffer.size()) return false;
+		const size_t needed = buffer.size() + extra;
+		if (needed > buffer.capacity())
+			buffer.reserve(std::min(limit, std::max(needed, buffer.capacity() + buffer.capacity()/2)));
+		return true;
+	};
+	return reserve(dc->_vertex, mesh.vertices.size()) && reserve(dc->_indices, mesh.indices.size()) &&
+		reserve(dc->cmdlist, mesh.layers.size());
+}
+
+static void append_text_mesh(rvg_cx* dc, const ovg_colr::mesh& mesh, auto state_for_layer)
+{
+	// All memory and frame state are reserved before publishing any geometry.
+	const auto vb = static_cast<int>(dc->_vertex.size()), ib = static_cast<int>(dc->_indices.size());
+	for (const auto& v : mesh.vertices) dc->_vertex.push_back({v.pos, v.uv, v.color});
+	dc->_indices.insert(dc->_indices.end(), mesh.indices.begin(), mesh.indices.end());
+	for (size_t i = 0; i < mesh.layers.size(); ++i) {
+		const auto& layer = mesh.layers[i];
+		dc->cmdlist.push_back({.vg = {.full_screen_quad = -1,
+			.vertex = {vb + layer.vertex.x, layer.vertex.y}, .index = {ib + layer.index.x, layer.index.y},
+			.state = state_for_layer(i), .type = 0, .ref = -1}});
+	}
+}
+
 static ovg_colr_result submit_colr_glyph(rvg_cx* dc, const glyph_draw_cmd& cmd)
 {
 	using result = ovg_colr_result;
@@ -7746,16 +7826,7 @@ static ovg_colr_result submit_colr_glyph(rvg_cx* dc, const glyph_draw_cmd& cmd)
 
 		struct frame_layer { vg_state_save_t state; pat_act brush; };
 		const size_t layer_count = mesh.layers.size();
-		const auto reserve = [](auto& buffer, size_t extra) {
-			const size_t limit = std::min(size_t(INT_MAX), buffer.max_size());
-			if (buffer.size() > limit || extra > limit - buffer.size()) return false;
-			const size_t needed = buffer.size() + extra;
-			if (needed > buffer.capacity())
-				buffer.reserve(std::min(limit, std::max(needed, buffer.capacity() + buffer.capacity()/2)));
-			return true;
-		};
-		if (!reserve(dc->_vertex, mesh.vertices.size()) || !reserve(dc->_indices, mesh.indices.size()) ||
-			!reserve(dc->cmdlist, layer_count) || (test && test->fail_reservation)) return report(result::reservation);
+		if (!reserve_text_mesh(dc, mesh) || (test && test->fail_reservation)) return report(result::reservation);
 		auto* frame = static_cast<frame_layer*>(dc->mac.allocate(layer_count * sizeof(frame_layer), alignof(frame_layer)));
 		if (!frame) return report(result::reservation);
 		size_t gradients = 0;
@@ -7778,30 +7849,171 @@ static ovg_colr_result submit_colr_glyph(rvg_cx* dc, const glyph_draw_cmd& cmd)
 			}
 		}
 
-		// No allocation, clip mutation, or caller-path operation below.
-		// The whole glyph becomes visible to the renderer at once.
-		const auto vb = static_cast<int>(dc->_vertex.size()), ib = static_cast<int>(dc->_indices.size());
-		for (const auto& v : mesh.vertices) dc->_vertex.push_back({v.pos, v.uv, v.color});
-		dc->_indices.insert(dc->_indices.end(), mesh.indices.begin(), mesh.indices.end());
-		for (size_t i = 0; i < layer_count; ++i) {
-			const auto& layer = mesh.layers[i];
-			dc->cmdlist.push_back({.vg = {.full_screen_quad = -1,
-				.vertex = {vb + layer.vertex.x, layer.vertex.y}, .index = {ib + layer.index.x, layer.index.y},
-				.state = &frame[i].state, .type = 0, .ref = -1}});
-		}
+		append_text_mesh(dc, mesh, [frame](size_t i) { return &frame[i].state; });
 		dc->gCount += gradients;
 		return report(result::published);
 	}
 	catch (const std::bad_alloc&) { return report(result::reservation); }
 }
 
+static bool valid_text_gradient(const ovg_text_gradient* brush)
+{
+	if (!brush || brush->stops.size() < 2 || brush->stops.size() > MAX_STOPS) return false;
+	const auto unit = [](float v) { return v >= 0 && v <= 1; }; // Reject NaN, too.
+	if (!unit(brush->start.x) || !unit(brush->start.y) || !unit(brush->end.x) || !unit(brush->end.y) ||
+		(brush->start.x == brush->end.x && brush->start.y == brush->end.y)) return false;
+	float previous = -1;
+	for (const auto& stop : brush->stops) {
+		if (!unit(stop.offset) || stop.offset <= previous) return false;
+		previous = stop.offset;
+	}
+	return true;
+}
+
+static bool static_monochrome_outlines(hb_font_t* font)
+{
+	if (!font || hb_font_get_synthetic_slant(font) != 0) return false;
+	float x = 0, y = 0;
+	hb_font_get_synthetic_bold(font, &x, &y, nullptr);
+	if (x != 0 || y != 0) return false;
+	unsigned coords = 0;
+	hb_font_get_var_coords_normalized(font, &coords);
+	auto* face = hb_font_get_face(font);
+	if (coords || (hb_face_get_index(face) & 0xffff0000u)) return false;
+	const auto table = [face](hb_tag_t tag) {
+		auto* blob = hb_face_reference_table(face, tag);
+		const bool present = hb_blob_get_length(blob) != 0;
+		hb_blob_destroy(blob);
+		return present;
+	};
+	// COLR is tested per actual shaped glyph in the font cache independently
+	// of the atlas. For other color sources, only claim proven monochrome faces.
+	return table(HB_TAG('g','l','y','f')) && table(HB_TAG('l','o','c','a')) &&
+		!table(HB_TAG('C','F','F',' ')) && !table(HB_TAG('C','F','F','2')) &&
+		!table(HB_TAG('f','v','a','r')) && !table(HB_TAG('g','v','a','r')) &&
+		!table(HB_TAG('S','V','G',' ')) && !table(HB_TAG('s','b','i','x')) &&
+		!table(HB_TAG('C','B','D','T')) && !table(HB_TAG('E','B','D','T')) && !table(HB_TAG('b','d','a','t'));
+}
+
+struct text_gradient_draw {
+	static constexpr unsigned max_attempts = 256, frame_attempts = 4096;
+	static constexpr size_t frame_vertices = 262144, frame_indices = 1048576;
+	struct frame_paint { vg_state_save_t state; pat_act brush; };
+
+	ovg_colr::mesh mesh;
+	ovg_colr::text_mesh_workspace workspace;
+	vg_gradient_t brush{};
+	glm::dmat3 device_from_text{1};
+	glm::dvec3 t_from_device{};
+	const ovg_text_gradient_test_options* test;
+	frame_paint* paint = nullptr;
+	hb_font_t* checked_font = nullptr;
+	bool checked_font_supported = false;
+	unsigned attempts = 0;
+
+	explicit text_gradient_draw(vg_alloc_cx* ac, const ovg_text_gradient_test_options* options)
+		: mesh(ac), workspace(ac), test(options) {}
+
+	bool prepare(const rvg_cx& dc, const vg_text_run_cx& run, glm::dvec2 origin, const ovg_text_gradient& input)
+	{
+		const auto& state = *dc.st;
+		if (state.curOperator != vg_operator_t::VG_OPERATOR_OVER || state.effect.type != VG_EFFECT_NONE ||
+			!(state.pushConsts.opacity >= 0 && state.pushConsts.opacity <= 1)) return false;
+		device_from_text = glm::dmat3(glm::mat3(state.pushConsts.mat));
+		if (!ovg_colr::invertible(device_from_text)) return false;
+		const glm::dvec2 extent(run._box.rc.z > 0 ? double(run._box.rc.z) : run.extents().width,
+			run._box.rc.w > 0 ? double(run._box.rc.w) : run.extents().height);
+		if (!(extent.x > 0 && extent.y > 0 && std::isfinite(extent.x) && std::isfinite(extent.y))) return false;
+		const auto start = origin + glm::dvec2(input.start.x, input.start.y) * extent;
+		const auto d = (glm::dvec2(input.end.x, input.end.y) - glm::dvec2(input.start.x, input.start.y)) * extent;
+		const double length2 = glm::dot(d, d);
+		if (!(length2 > 1e-12 && std::isfinite(length2))) return false;
+		const auto t = d / length2;
+		t_from_device = glm::transpose(glm::inverse(device_from_text)) * glm::dvec3(t, -glm::dot(t, start));
+		if (!std::isfinite(t_from_device.x) || !std::isfinite(t_from_device.y) || !std::isfinite(t_from_device.z))
+			return false;
+		brush.type = ovg_colr_linear;
+		brush.count = static_cast<int>(input.stops.size());
+		const float alpha = float(run._st.color >> 24) / 255.f;
+		for (unsigned i = 0; i < input.stops.size(); ++i) {
+			brush.stops[i] = input.stops[i].offset;
+			brush.colors[i] = ovg_colr::linear_premultiplied_stop(input.stops[i].color, alpha);
+		}
+		return true;
+	}
+
+	bool try_glyph(rvg_cx* dc, const glyph_draw_cmd& cmd)
+	{
+		const auto* e = cmd.entry;
+		if (!e || e->colr || e->has_color || !e->path_data || !e->path_size || e->em_units <= 0) return false;
+		if (checked_font != e->font) {
+			checked_font = e->font;
+			checked_font_supported = static_monochrome_outlines(checked_font);
+		}
+		if (!checked_font_supported) return false;
+		using result = ovg_colr_result;
+		auto* stats = test ? test->stats : nullptr;
+		const auto failure = [stats](size_t ovg_text_gradient_stats::*reason) {
+			if (stats) { ++stats->fallback_glyphs; ++(stats->*reason); }
+			return false;
+		};
+		const auto limit = test && test->glyph_limit ? std::min(max_attempts, test->glyph_limit) : max_attempts;
+		const auto frame_limit = test && test->frame_glyph_limit
+			? std::min(frame_attempts, test->frame_glyph_limit) : frame_attempts;
+		if (attempts >= limit || dc->text_gradient_attempts >= frame_limit ||
+			dc->text_gradient_vertices >= frame_vertices || dc->text_gradient_indices >= frame_indices)
+			return failure(&ovg_text_gradient_stats::budget_failures);
+		++attempts;
+		++dc->text_gradient_attempts;
+		try {
+			const auto s = double(cmd.fontsize) / e->em_units;
+			const glm::dmat3 glyph(s,0,0, 0,s,0, cmd.pos.x,cmd.pos.y,1); // Cache is already Y-down.
+			const auto r = ovg_colr::prepare_text_gradient_mesh(mesh, workspace, {e->path_data,e->path_size},
+				device_from_text * glyph, t_from_device, brush);
+			if (r == result::reservation) return failure(&ovg_text_gradient_stats::publication_failures);
+			if (r != result::none) return failure(&ovg_text_gradient_stats::mesh_failures);
+			if ((test && test->glyph_vertex_limit && mesh.vertices.size() > test->glyph_vertex_limit) ||
+				mesh.vertices.size() > frame_vertices - dc->text_gradient_vertices ||
+				mesh.indices.size() > frame_indices - dc->text_gradient_indices)
+				return failure(&ovg_text_gradient_stats::budget_failures);
+			if ((test && test->fail_publish) || !reserve_text_mesh(dc, mesh))
+				return failure(&ovg_text_gradient_stats::publication_failures);
+			if (!paint) {
+				paint = static_cast<frame_paint*>(dc->mac.allocate(sizeof(frame_paint), alignof(frame_paint)));
+				if (!paint) return failure(&ovg_text_gradient_stats::publication_failures);
+				std::construct_at(paint);
+				paint->state = *dc->st;
+				paint->state.dashes = nullptr;
+				paint->state.dashCount = 0;
+				paint->state.curFillRule = VG_FILL_RULE_NON_ZERO;
+				paint->state.pushConsts.mat = paint->state.pushConsts.matInv = glm::mat3x2(1);
+				paint->state.pushConsts.fsq_patternType = VG_PATTERN_TYPE_SOLID;
+				ovg_set_source_color(&paint->state, 0xffffffffu);
+				paint->brush.type = VG_PATTERN_TYPE_LINEAR;
+				paint->brush.g = brush;
+				paint->brush.data = &paint->brush.g;
+				paint->state.pattern = &paint->brush;
+			}
+			append_text_mesh(dc, mesh, [this](size_t) { return &paint->state; });
+			dc->text_gradient_vertices += mesh.vertices.size();
+			dc->text_gradient_indices += mesh.indices.size();
+			++dc->gCount;
+			if (stats) ++stats->gradient_glyphs;
+			return true;
+		} catch (const std::bad_alloc&) {
+			return failure(&ovg_text_gradient_stats::publication_failures);
+		}
+	}
+};
+
 template<class CB>
-static void submit_text_glyphs(CB* cb, rvg_t* rvg, text_raster_cache& batches, const text_draw_list* list)
+static void submit_text_glyphs(CB* cb, rvg_t* rvg, text_raster_cache& batches, const text_draw_list* list,
+	text_gradient_draw* gradient = nullptr)
 {
 	auto* dc = static_cast<rvg_cx*>(rvg);
 	auto* private_frame = dc->colr_frame_active ? dc : nullptr;
 	const std::span<const glyph_draw_cmd> cmds = list->cmds;
-	if (!list->has_color_fallback && !list->candidate_cache) {
+	if (!gradient && !list->has_color_fallback && !list->candidate_cache) {
 		build_raster_batches(batches, cmds, list->has_color, private_frame);
 		submit_raster_batches(cb, rvg, batches);
 		submit_vector_cmds(cb, rvg, cmds, false, 0);
@@ -7812,15 +8024,20 @@ static void submit_text_glyphs(CB* cb, rvg_t* rvg, text_raster_cache& batches, c
 	for (size_t first = 0; first < cmds.size();) {
 		const auto& cmd = cmds[first];
 		size_t end = first + 1;
+		if (gradient && (cmd.type == glyph_draw_cmd::RASTER || cmd.type == glyph_draw_cmd::VECTOR) &&
+			gradient->try_glyph(dc, cmd)) {
+			first = end;
+			continue;
+		}
 		switch (cmd.type) {
 		case glyph_draw_cmd::RASTER:
-			while (end < cmds.size() && end - first < 16384 &&
+			while (!gradient && end < cmds.size() && end - first < 16384 &&
 				cmds[end].type == cmd.type && cmds[end].entry->atlas_img == cmd.entry->atlas_img) ++end;
 			build_raster_batches(batches, cmds.subspan(first, end - first), list->has_color, private_frame);
 			submit_raster_batches(cb, rvg, batches);
 			break;
 		case glyph_draw_cmd::VECTOR:
-			while (end < cmds.size() && cmds[end].type == cmd.type) ++end;
+			while (!gradient && end < cmds.size() && cmds[end].type == cmd.type) ++end;
 			submit_vector_cmds(cb, rvg, cmds.subspan(first, end - first), false, 0);
 			break;
 		case glyph_draw_cmd::COLR_CANDIDATE: {
@@ -7875,6 +8092,10 @@ void ovg_ctx_cx::submit_vector_glyphs_stroked(rvg_t* rvg, const text_draw_list* 
 }
 void ovg_ctx_cx::submit_draw_list(rvg_t* rvg, const text_draw_list* list)
 {
+	submit_draw_list(rvg, list, nullptr);
+}
+void ovg_ctx_cx::submit_draw_list(rvg_t* rvg, const text_draw_list* list, text_gradient_draw* gradient)
+{
 	auto cb = this;
 	gem_info_t info2d = {};
 	info2d.blendMode = (uint8_t)blendMode_e::normal_prem;
@@ -7886,9 +8107,10 @@ void ovg_ctx_cx::submit_draw_list(rvg_t* rvg, const text_draw_list* list)
 	auto mat = ovg_ortho(rvg->width, rvg->height, -1.0f, 1.0f, 0);
 	cb->set_geom_state(rvg, &info2d, &mat);
 
-	submit_text_glyphs(cb, rvg, batches, list);
+	submit_text_glyphs(cb, rvg, batches, list, gradient);
 }
-void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_run_cx* run)
+void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_run_cx* run,
+	const ovg_text_gradient* brush = nullptr, const ovg_text_gradient_test_options* test = nullptr)
 {
 	if (!run || (!ocb && !ctx)) return;
 
@@ -7897,7 +8119,8 @@ void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_ru
 	if (run->glyph_count() == 0) return;
 	const auto* ts = &run->_st;
 	glm::vec2 origin;
-	if (!text_glow_origin(*run, origin)) return;
+	glm::dvec2 aligned;
+	if (!text_glow_origin(*run, origin, brush ? &aligned : nullptr)) return;
 	const auto [offset_x, baseline_y] = origin;
 
 	const bool has_glow = (ts->color_glow >> 24) != 0;
@@ -7957,9 +8180,15 @@ void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_ru
 			(ts->color >> 24) == 255 && dc->st->pushConsts.opacity == 1.0f &&
 			dc->st->curOperator == vg_operator_t::VG_OPERATOR_OVER && dc->st->effect.type == VG_EFFECT_NONE;
 		run->populate_draw_list(main_list, offset_x, baseline_y, ts->color, vg_text_run_cx::COLOR_BODY, colr, dc->colr_test);
-		if (ctxp)
-			submit_draw_list(*ctxp, rvg, &main_list);
-		else if (ocbp)
+		if (ctxp) {
+			if (brush && dc->text_gradient_enabled && dc->st) {
+				text_gradient_draw gradient(dc->ac, test);
+				ctxp->submit_draw_list(rvg, &main_list,
+					gradient.prepare(*dc, *run, aligned, *brush) ? &gradient : nullptr);
+			} else {
+				submit_draw_list(*ctxp, rvg, &main_list);
+			}
+		} else if (ocbp)
 			submit_draw_list(*ocbp, rvg, &main_list);
 		main_list.clear(); // Submitted tiles are now retained only by the frame and cache.
 	}
@@ -7983,6 +8212,45 @@ void vg_add_text(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, text_st_t* p, 
 	if (!run || run->glyph_count() == 0)
 		return;
 	vg_add_text_run(ocb, ctx, rvg, run);
+}
+
+void ovg_add_text_gradient(rvg_t* rvg, text_st_t* text, text_style_t* style, text_box_rt* box,
+	const ovg_text_gradient* brush, const ovg_text_gradient_test_options* test)
+{
+	auto* stats = test ? test->stats : nullptr;
+	if (stats) *stats = {};
+	auto* dc = static_cast<rvg_cx*>(rvg);
+	if (!dc || !dc->path || !dc->st || !dc->ac) return;
+	auto* ctx = static_cast<ovg_ctx_cx*>(dc->ac->ptr);
+	if (!ctx || !text || !text->text || !style || !style->family) return;
+	if (!valid_text_gradient(brush)) brush = nullptr;
+	// A temporary solid fallback is not a replayable substitute for a valid
+	// request. Mark the interval even if no O3 geometry can be produced.
+	if (brush && dc->_recording) dc->text_gradient_recording_rejected = true;
+	auto* run = ctx->text_cache.get(text, style, box, stats ? &stats->shaped : nullptr);
+	if (!run || !run->glyph_count()) return;
+
+	// Old stroke/effects and the old outline fallback are part of this call,
+	// too. Give them their own scratch path and an independently owned state.
+	ovg_path_t path(dc->ac);
+	path.enable_tess2 = dc->path->enable_tess2;
+	auto* state = dc->new_ss(dc->st);
+	struct restore_binding {
+		rvg_cx* dc;
+		ovg_path_t* path;
+		vg_state_save_t* state;
+		gem_info_t geometry;
+		glm::mat4 matrix;
+		~restore_binding() {
+			dc->free_state(dc->st);
+			dc->path = path;
+			dc->st = state;
+			dc->gps.curState = geometry;
+			dc->gps.mat = matrix;
+		}
+	} restore{dc, dc->path, dc->st, dc->gps.curState, dc->gps.mat};
+	dc->set_path(&path, state);
+	vg_add_text_run(nullptr, ctx, rvg, run, brush, test);
 }
 #else
 

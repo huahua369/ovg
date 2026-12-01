@@ -77,7 +77,7 @@ struct ovg_image_data :public vg_image_t {
 class image_cache_cx
 {
 public:
-	std::vector<stb_packer*> _packer;
+	std::vector<std::shared_ptr<stb_packer>> _packer;
 	std::vector<ovg_image_data*> _data;
 	int width = 1024;					// 纹理宽高
 	int height = 1024;
@@ -95,7 +95,7 @@ public:
 	// 清空所有缓存
 	void clear();
 	// Retain the owning packer through a private render scope.
-	std::shared_ptr<ovg_image_data> retain(vg_image_t*) const;
+	std::shared_ptr<ovg_image_data> retain(vg_image_t*, std::shared_ptr<const uint64_t>* revision = nullptr) const;
 private:
 	stb_packer* get_last_packer(bool isnew);
 
@@ -263,7 +263,7 @@ struct glyph_draw_cmd {
 };
 
 glyph_draw_cmd glyph_atlas_draw(glyph_atlas_entry*, float x, float y, uint32_t color, int fontsize);
-std::shared_ptr<ovg_image_data> retain_glyph_atlas(const glyph_atlas_entry&);
+std::shared_ptr<ovg_image_data> retain_glyph_atlas(const glyph_atlas_entry&, std::shared_ptr<const uint64_t>* revision = nullptr);
 
 struct text_draw_list {
 	std::vector<glyph_draw_cmd> cmds;
