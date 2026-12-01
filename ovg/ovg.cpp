@@ -61,6 +61,8 @@
 #if (__has_include("ovg_fonts.h"))
 #include "ovg_fonts.h"
 #include "ovg_color_glyph.h"
+#include "ovg_colr_mesh.h"
+#include "ovg_colr_gradient.h"
 #include <harfbuzz/hb.h> 
 #include <fontconfig/fontconfig.h>
 #endif
@@ -2185,6 +2187,7 @@ struct rvg_cx :public rvg_t {
 	vg_map<vg_image_t*, vg_image_desc_t> _images;
 	vg_vector<vg_image_desc_t*> _images_up;
 	std::unordered_map<vg_image_t*, std::shared_ptr<ovg_color_tile>> color_tiles;
+	std::unordered_map<vg_image_t*, std::shared_ptr<ovg_image_data>> colr_atlases;
 
 	// 23d
 	geom_primitive gps;
@@ -2201,6 +2204,9 @@ struct rvg_cx :public rvg_t {
 	// 录制快照：start_recording 时记录当前各 vector 的末尾位置，
 	// stop_recording 时将 [快照起点, 当前末尾) 区间深拷贝进 ovg_recording_t。
 	bool     _recording = false;
+	bool colr_frame_active = false;
+	bool colr_enabled = false;
+	const ovg_colr_test_options* colr_test = nullptr;
 	uint32_t _rec_start_cmd = 0;
 	uint32_t _rec_start_vtx = 0;
 	uint32_t _rec_start_idx = 0;
@@ -2300,6 +2306,8 @@ void rvg_cx::clear_all()
 	}
 	_images.clear();
 	color_tiles.clear();
+	colr_atlases.clear();
+	if (colr_frame_active) curClip = {};
 	// 清空录制快照 — clear_all() 在帧边界调用，cmdlist/_vertex/_indices 都被清了，
 	// 此时旧的 _rec_start_* 索引已经失效，必须复位，否则 stop_recording 会越界读。
 	_recording = false;
@@ -4640,9 +4648,8 @@ void mesh2d_x::add_image_angle(void* img, const glm::ivec2& texsize, const glm::
 
 #endif // 1
 
-ovg_draw_data_t get_draw_list(rvg_t* p0)
+static ovg_draw_data_t pack_draw_list(rvg_cx* p)
 {
-	rvg_cx* p = (rvg_cx*)p0;
 	ovg_draw_data_t ret = {};
 	if (p)
 	{
@@ -4671,6 +4678,46 @@ ovg_draw_data_t get_draw_list(rvg_t* p0)
 		ret.pipeinfo_count = p->gps.build_pipes.size();
 	}
 	return ret;
+}
+
+ovg_draw_data_t get_draw_list(rvg_t* p0)
+{
+	auto* p = static_cast<rvg_cx*>(p0);
+	// Target-bound commands may only be consumed inside the private scope.
+	return p && p->colr_frame_active ? ovg_draw_data_t{} : pack_draw_list(p);
+}
+
+void ovg_colr_encode_frame(rvg_t* rvg, vg_fbo_t* fbo, bool eligible,
+	void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user,
+	const ovg_colr_test_options* test)
+{
+	auto* dc = static_cast<rvg_cx*>(rvg);
+	if (!dc || !draw || !consume || dc->colr_frame_active || dc->_recording || !dc->cmdlist.empty()) return;
+	if (test && test->result) *test->result = ovg_colr_result::none;
+	if (test && test->collected_layers) *test->collected_layers = 0;
+	dc->colr_frame_active = true;
+	dc->colr_enabled = fbo && eligible;
+	dc->colr_test = test;
+	dc->curClip = {};
+	struct release_frame {
+		rvg_cx* dc;
+		~release_frame() {
+			dc->colr_enabled = false;
+			dc->colr_test = nullptr;
+			dc->clear_all();
+			dc->colr_frame_active = false;
+		}
+	} release{dc};
+	draw(user, rvg);
+	auto data = pack_draw_list(dc);
+	data.fbo = fbo;
+	if (consume(user, data)) {
+		for (const auto& [image, atlas] : dc->colr_atlases) {
+			const auto update = dc->_images.find(image);
+			if (update != dc->_images.end() && !update->second.dirty && update->second.pixels == atlas->data)
+				atlas->valid = false;
+		}
+	}
 }
 
 // cmd ctx
@@ -5325,10 +5372,13 @@ ovg_recording_t* vctx_stop_recording(rvg_t* ctx0, ovg_recording_t* pr)
 	v->_recording = false;
 
 	// A display list does not own geometry vertices or image descriptors.
-	// Do not cache a list that would replay a dangling color-tile quad.
+	// Do not cache a dangling color-tile quad, or a raster atlas quad
+	// encoded in the private scope (the atlas belongs to the frame).
 	if (std::any_of(v->cmdlist.begin() + v->_rec_start_cmd, v->cmdlist.end(),
-		[](const gcmd_t& cmd) {
-			return cmd.g.stype == DRAW_GEOM && (cmd.g.state.flags & ovg_color_tile_clip);
+		[v](const gcmd_t& cmd) {
+			return cmd.g.stype == DRAW_GEOM &&
+				((cmd.g.state.flags & ovg_color_tile_clip) ||
+				 (v->colr_frame_active && v->colr_atlases.contains(static_cast<vg_image_t*>(cmd.g.texture))));
 		})) return nullptr;
 
 	auto rec = pr ? pr : new ovg_recording_t();
@@ -7207,7 +7257,8 @@ void get_sys_family(font_cache_cx* p) {
 #ifdef OVG_FONT_H
 // 位图字形按 atlas 合批。缓存只清长度、保留 capacity，
 // 因此连续帧/同一文本的多次提交（阴影、描边、主文本）不会反复分配顶点缓冲。
-void build_raster_batches(text_raster_cache& cache, std::span<const glyph_draw_cmd> cmds, bool has_color)
+void build_raster_batches(text_raster_cache& cache, std::span<const glyph_draw_cmd> cmds, bool has_color,
+	rvg_cx* private_frame)
 {
 	cache.begin();
 
@@ -7223,6 +7274,10 @@ void build_raster_batches(text_raster_cache& cache, std::span<const glyph_draw_c
 		if (cmd.type != glyph_draw_cmd::RASTER)
 			continue;
 
+		if (private_frame && !private_frame->colr_atlases.contains(cmd.entry->atlas_img)) {
+			if (auto atlas = retain_glyph_atlas(*cmd.entry))
+				private_frame->colr_atlases.emplace(cmd.entry->atlas_img, std::move(atlas));
+		}
 		auto& b = cache.get(cmd.entry->atlas_img, glyph_count);
 		uint16_t base = (uint16_t)(b.verts.size() / 2);
 
@@ -7261,13 +7316,14 @@ void build_raster_batches(text_raster_cache& cache, std::span<const glyph_draw_c
 template<class CB>
 void submit_raster_batches(CB* cb, rvg_t* rvg, text_raster_cache& cache)
 {
+	auto* dc = static_cast<rvg_cx*>(rvg);
 	for (auto& [atlas_img, b] : cache.batches()) {
 		if (b.verts.empty())
 			continue;
 
 		auto img = (ovg_image_data*)atlas_img;
 		vg_image_desc_t desc = {};
-		if (img->valid)
+		if (img->valid && (!dc->colr_frame_active || !dc->_images.contains(img)))
 		{
 			desc.width = img->width;
 			desc.height = img->height;
@@ -7276,7 +7332,9 @@ void submit_raster_batches(CB* cb, rvg_t* rvg, text_raster_cache& cache)
 			desc.pixels = img->data;
 			desc.x = 0, desc.y = 0, desc.w = img->width, desc.h = img->height;		// 更新矩形区域
 			desc.is_copy = false;
-			img->valid = false;
+			// An observed or dropped private frame must not swallow a
+			// pending upload. The real consumer acknowledges it later.
+			if (!dc->colr_frame_active) img->valid = false;
 			//std::string fn = "temp/font_pack_ovg.png";
 			//write_png_bgra(fn.c_str(), (uint8_t*)img->data, img->width, img->height);
 			cb->image_update(rvg, img, &desc);
@@ -7661,12 +7719,90 @@ static void submit_color_glyph(CB* cb, rvg_t* rvg, const glyph_draw_cmd& cmd)
 	dc->gps.curState = state;
 }
 
+static ovg_colr_result submit_colr_glyph(rvg_cx* dc, const glyph_draw_cmd& cmd)
+{
+	using result = ovg_colr_result;
+	const auto* test = dc->colr_test;
+	const auto report = [test](result r) {
+		if (test && test->result) *test->result = r;
+		return r;
+	};
+	try {
+		const auto graph = ovg_colr::collect(cmd.entry->font, cmd.gid,
+			static_cast<ovg_colr::profile>(cmd.colr_profile), test);
+		if (test && test->collected_layers) *test->collected_layers = static_cast<unsigned>(graph.layers.size());
+		if (graph.result != result::none || graph.layers.empty())
+			return report(graph.result == result::none ? result::signature : graph.result);
+
+		const double s = static_cast<double>(cmd.fontsize) / cmd.entry->em_units;
+		// COLR outlines and paints share Y-up font units. Apply the Y flip
+		// exactly once, then the pen and the caller's complete affine matrix.
+		const glm::dmat3 place(s,0,0, 0,-s,0, cmd.pos.x,cmd.pos.y,1);
+		const auto device_from_font = glm::dmat3(glm::mat3(dc->st->pushConsts.mat)) * place;
+		if (!(s > 0) || !ovg_colr::invertible(device_from_font)) return report(result::tessellation);
+		ovg_colr::mesh mesh(dc->ac);
+		if (const auto r = ovg_colr::prepare_mesh(mesh, dc->ac, graph, device_from_font, test); r != result::none)
+			return report(r);
+
+		struct frame_layer { vg_state_save_t state; pat_act brush; };
+		const size_t layer_count = mesh.layers.size();
+		const auto reserve = [](auto& buffer, size_t extra) {
+			const size_t limit = std::min(size_t(INT_MAX), buffer.max_size());
+			if (buffer.size() > limit || extra > limit - buffer.size()) return false;
+			const size_t needed = buffer.size() + extra;
+			if (needed > buffer.capacity())
+				buffer.reserve(std::min(limit, std::max(needed, buffer.capacity() + buffer.capacity()/2)));
+			return true;
+		};
+		if (!reserve(dc->_vertex, mesh.vertices.size()) || !reserve(dc->_indices, mesh.indices.size()) ||
+			!reserve(dc->cmdlist, layer_count) || (test && test->fail_reservation)) return report(result::reservation);
+		auto* frame = static_cast<frame_layer*>(dc->mac.allocate(layer_count * sizeof(frame_layer), alignof(frame_layer)));
+		if (!frame) return report(result::reservation);
+		size_t gradients = 0;
+		for (size_t i = 0; i < layer_count; ++i) {
+			auto& dst = *std::construct_at(frame + i);
+			dst.state = *dc->st;
+			dst.state.dashes = nullptr;
+			dst.state.dashCount = 0;
+			dst.state.curFillRule = VG_FILL_RULE_NON_ZERO;
+			dst.state.pushConsts.mat = dst.state.pushConsts.matInv = glm::mat3x2(1);
+			dst.state.pushConsts.fsq_patternType = VG_PATTERN_TYPE_SOLID;
+			const auto& layer = mesh.layers[i];
+			ovg_set_source_color(&dst.state, layer.rgba);
+			if (layer.gradient.count) {
+				dst.brush.type = VG_PATTERN_TYPE_LINEAR;
+				dst.brush.g = layer.gradient;
+				dst.brush.data = &dst.brush.g;
+				dst.state.pattern = &dst.brush;
+				++gradients;
+			}
+		}
+
+		// No allocation, clip mutation, or caller-path operation below.
+		// The whole glyph becomes visible to the renderer at once.
+		const auto vb = static_cast<int>(dc->_vertex.size()), ib = static_cast<int>(dc->_indices.size());
+		for (const auto& v : mesh.vertices) dc->_vertex.push_back({v.pos, v.uv, v.color});
+		dc->_indices.insert(dc->_indices.end(), mesh.indices.begin(), mesh.indices.end());
+		for (size_t i = 0; i < layer_count; ++i) {
+			const auto& layer = mesh.layers[i];
+			dc->cmdlist.push_back({.vg = {.full_screen_quad = -1,
+				.vertex = {vb + layer.vertex.x, layer.vertex.y}, .index = {ib + layer.index.x, layer.index.y},
+				.state = &frame[i].state, .type = 0, .ref = -1}});
+		}
+		dc->gCount += gradients;
+		return report(result::published);
+	}
+	catch (const std::bad_alloc&) { return report(result::reservation); }
+}
+
 template<class CB>
 static void submit_text_glyphs(CB* cb, rvg_t* rvg, text_raster_cache& batches, const text_draw_list* list)
 {
+	auto* dc = static_cast<rvg_cx*>(rvg);
+	auto* private_frame = dc->colr_frame_active ? dc : nullptr;
 	const std::span<const glyph_draw_cmd> cmds = list->cmds;
-	if (!list->has_color_fallback) {
-		build_raster_batches(batches, cmds, list->has_color);
+	if (!list->has_color_fallback && !list->candidate_cache) {
+		build_raster_batches(batches, cmds, list->has_color, private_frame);
 		submit_raster_batches(cb, rvg, batches);
 		submit_vector_cmds(cb, rvg, cmds, false, 0);
 		return;
@@ -7680,13 +7816,30 @@ static void submit_text_glyphs(CB* cb, rvg_t* rvg, text_raster_cache& batches, c
 		case glyph_draw_cmd::RASTER:
 			while (end < cmds.size() && end - first < 16384 &&
 				cmds[end].type == cmd.type && cmds[end].entry->atlas_img == cmd.entry->atlas_img) ++end;
-			build_raster_batches(batches, cmds.subspan(first, end - first), list->has_color);
+			build_raster_batches(batches, cmds.subspan(first, end - first), list->has_color, private_frame);
 			submit_raster_batches(cb, rvg, batches);
 			break;
 		case glyph_draw_cmd::VECTOR:
 			while (end < cmds.size() && cmds[end].type == cmd.type) ++end;
 			submit_vector_cmds(cb, rvg, cmds.subspan(first, end - first), false, 0);
 			break;
+		case glyph_draw_cmd::COLR_CANDIDATE: {
+			const auto outcome = submit_colr_glyph(dc, cmd);
+			if (outcome == ovg_colr_result::published) break;
+			// Construct precisely the O1 command for this shaped entry. An
+			// existing atlas stays in use; large glyphs try one tile.
+			if (cmd.entry->atlas_img) {
+				const auto raster = glyph_atlas_draw(cmd.entry, cmd.pos.x, cmd.pos.y, cmd.color, cmd.fontsize);
+				build_raster_batches(batches, std::span(&raster, 1), list->has_color, private_frame);
+				submit_raster_batches(cb, rvg, batches);
+			} else {
+				auto fallback = cmd;
+				fallback.color_tile = list->candidate_cache->get_color_tile(cmd.entry->font, cmd.gid, cmd.fontsize);
+				fallback.type = fallback.color_tile ? glyph_draw_cmd::COLOR_TILE : glyph_draw_cmd::MISSING_COLOR;
+				submit_color_glyph(cb, rvg, fallback);
+			}
+			break;
+		}
 		case glyph_draw_cmd::COLOR_TILE:
 		case glyph_draw_cmd::MISSING_COLOR:
 			submit_color_glyph(cb, rvg, cmd);
@@ -7800,7 +7953,10 @@ void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_ru
 	if (!has_glow || (ts->color >> 24) != 0) {
 		main_list.clear();
 		main_list.has_color = true;
-		run->populate_draw_list(main_list, offset_x, baseline_y, ts->color, vg_text_run_cx::COLOR_BODY);
+		const bool colr = ctxp && dc->colr_enabled && !dc->_recording && dc->st &&
+			(ts->color >> 24) == 255 && dc->st->pushConsts.opacity == 1.0f &&
+			dc->st->curOperator == vg_operator_t::VG_OPERATOR_OVER && dc->st->effect.type == VG_EFFECT_NONE;
+		run->populate_draw_list(main_list, offset_x, baseline_y, ts->color, vg_text_run_cx::COLOR_BODY, colr, dc->colr_test);
 		if (ctxp)
 			submit_draw_list(*ctxp, rvg, &main_list);
 		else if (ocbp)

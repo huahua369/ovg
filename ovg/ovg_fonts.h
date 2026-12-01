@@ -94,6 +94,8 @@ public:
 	ovg_image_data* push_cache_bitmap(hb_raster_image_t* img, glm::ivec2* pos, int linegap = 0);
 	// 清空所有缓存
 	void clear();
+	// Retain the owning packer through a private render scope.
+	std::shared_ptr<ovg_image_data> retain(vg_image_t*) const;
 private:
 	stb_packer* get_last_packer(bool isnew);
 
@@ -245,8 +247,9 @@ struct vg_text_extents_t {
 	float x_bearing;
 	float y_bearing;
 };
+struct ovg_colr_test_options;
 struct glyph_draw_cmd {
-	enum { RASTER, VECTOR, COLOR_TILE, MISSING_COLOR } type;
+	enum { RASTER, VECTOR, COLOR_TILE, MISSING_COLOR, COLR_CANDIDATE } type;
 	glyph_atlas_entry* entry;
 	glm::vec2         pos;      // 字形位置（已加 pen offset）
 	glm::vec2         size;     // 像素尺寸
@@ -255,7 +258,12 @@ struct glyph_draw_cmd {
 
 	int fontsize = 18;
 	std::shared_ptr<ovg_color_tile> color_tile;
+	uint32_t gid = 0;
+	uint8_t colr_profile = 0;
 };
+
+glyph_draw_cmd glyph_atlas_draw(glyph_atlas_entry*, float x, float y, uint32_t color, int fontsize);
+std::shared_ptr<ovg_image_data> retain_glyph_atlas(const glyph_atlas_entry&);
 
 struct text_draw_list {
 	std::vector<glyph_draw_cmd> cmds;
@@ -263,8 +271,8 @@ struct text_draw_list {
 	int fontsize = 18;
 	bool has_color = false;	// 彩色启用
 	bool has_color_fallback = false;
+	font_cache_cx* candidate_cache = nullptr;
 	void clear();
-	void push_raster(glyph_atlas_entry* e, float x, float y, float w, float h, const glm::vec4& uv, uint32_t c);
 	void push_vector(glyph_atlas_entry* e, float x, float y, uint32_t c);
 };
 
@@ -339,7 +347,8 @@ public:
 	// 清除所有缓存引用（字体变了时调用，不释放 atlas 数据）
 	void clear_glyphs();
 
-	void populate_draw_list(text_draw_list& list, float origin_x, float origin_y, uint32_t color, render_mode m);
+	void populate_draw_list(text_draw_list& list, float origin_x, float origin_y, uint32_t color, render_mode m,
+		bool colr_enabled = false, const ovg_colr_test_options* colr_test = nullptr);
 	void visit_ink(float baseline_x, float baseline_y, vg_text_ink_fn emit, void* user) const;
 	// 访问结果
 	const vg_text_extents_t& extents() const { return _extents; }

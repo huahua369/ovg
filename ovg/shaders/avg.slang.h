@@ -57,6 +57,7 @@ static const int RADIAL = 3;
 static const int MESH = 4;
 static const int RASTER_SOURCE = 5;
 static const int SWEEP = 6;
+static const int COLR_LINEAR = 7;  // Matches ovg_colr_linear in ovg_colr_gradient.h.
 
 [shader("vertex")]
 VSOutput main(VSInput input)
@@ -100,7 +101,7 @@ float gpu_extend_t(float t, int extend)
 	return clamp(t, 0.0, 1.0);  /* PAD (default) */
 }
 
-float4 gpu_eval_stops(int stop_count, float t)
+float4 gpu_eval_stops(int stop_count, float t, bool colr = false)
 {
 	float off_prev;
 	float4 col_prev = gpu_stop_color(0, off_prev);
@@ -113,14 +114,31 @@ float4 gpu_eval_stops(int stop_count, float t)
 		if (t <= off)
 		{
 			float span = off - off_prev;
-			float f = span > 1e-6 ? (t - off_prev) / span : 0.0;
+			float epsilon = colr ? 0.0 : 1e-6;  // COLR stops are strictly increasing.
+			float f = span > epsilon ? (t - off_prev) / span : 0.0;
 			float4 pm = lerp(col_prev, col, f);
-			return pm.a > 1e-6 ? pm : float4(0.0);
+			return pm.a > epsilon ? pm : float4(0.0);
 		}
 		col_prev = col;
 		off_prev = off;
 	}
 	return col_prev;
+}
+
+float gpu_encode_srgb(float linear)
+{
+	return linear <= 0.0031308 ? 12.92 * linear : 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
+}
+
+float4 gpu_sample_colr_linear(float t)
+{
+	float4 pm = gpu_eval_stops(int(uboGrad.count), clamp(t, 0.0, 1.0), true);
+	if (pm.a <= 0.0)
+		return float4(0.0);
+	// The CPU supplies premultiplied linear-light stops; the target blends sRGB bytes.
+	float3 linear = clamp(pm.rgb / pm.a, 0.0, 1.0);
+	float3 srgb = float3(gpu_encode_srgb(linear.r), gpu_encode_srgb(linear.g), gpu_encode_srgb(linear.b));
+	return float4(srgb * pm.a, pm.a);
 }
 
 float2 gpu_apply_minv(int4 m, float2 v)
@@ -322,7 +340,11 @@ float4 gpu_paint(float2 renderCoord, float4 inSrc, float2x3 inMat, int inPatType
 [shader("fragment")]
 float4 fragMain(VSOutput input)
 {
-	float4 c = gpu_paint(input.pos.xy, input.Src, input.Mat, input.PatType);
+	float4 c;
+	if (input.PatType == COLR_LINEAR)
+		c = gpu_sample_colr_linear(input.UV.x);
+	else
+		c = gpu_paint(input.pos.xy, input.Src, input.Mat, input.PatType);
 	c *= input.Opacity;
 	return c;
 }

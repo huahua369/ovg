@@ -71,6 +71,7 @@
 #include "ovg.h"
 #include "ovg_fonts.h"
 #include "ovg_color_glyph.h"
+#include "ovg_colr_collect.h"
 #include <mutex>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -2347,6 +2348,7 @@ void free_packer(packer_base* p)
 
 class stb_packer :public packer_base
 {
+	unsigned refs = 1; // Owning image_cache_cx plus any active private frames.
 public:
 	stbrp_context _ctx = {};
 	ovg_image_data img = {};
@@ -2356,6 +2358,8 @@ public:
 public:
 	stb_packer() {}
 	~stb_packer() {}
+	void retain() { ++refs; }
+	void release() { if (--refs == 0) delete this; }
 	ovg_image_data* get() {
 		return &img;
 	}
@@ -2551,10 +2555,27 @@ void image_cache_cx::clear()
 {
 	for (auto it : _packer)
 	{
-		if (it)delete it;
+		if (it) it->release();
 	}
 	_packer.clear();
 	_data.clear();
+}
+
+std::shared_ptr<ovg_image_data> image_cache_cx::retain(vg_image_t* image) const
+{
+	for (auto* page : _packer) {
+		if (page->get() != image) continue;
+		page->retain();
+		return {page->get(), [page](ovg_image_data*) { page->release(); }};
+	}
+	return {};
+}
+
+std::shared_ptr<ovg_image_data> retain_glyph_atlas(const glyph_atlas_entry& entry)
+{
+	if (!entry.font || !entry.atlas_img) return {};
+	const auto* cache = static_cast<const font_cache_cx*>(hb_font_get_user_data(entry.font, &g_font_cache_key));
+	return cache ? cache->image_cache.retain(entry.atlas_img) : nullptr;
 }
 
 stb_packer* image_cache_cx::get_last_packer(bool isnew)
@@ -2570,9 +2591,12 @@ stb_packer* image_cache_cx::get_last_packer(bool isnew)
 	return *_packer.rbegin();
 }
 
-void text_draw_list::clear() { cmds.clear(); has_color_fallback = false; }
-void text_draw_list::push_raster(glyph_atlas_entry* e, float x, float y, float w, float h, const glm::vec4& uv, uint32_t c) {
-	cmds.push_back({ glyph_draw_cmd::RASTER, e, {x,y}, {w,h}, uv, c ,fontsize });
+void text_draw_list::clear() { cmds.clear(); has_color_fallback = false; candidate_cache = nullptr; }
+glyph_draw_cmd glyph_atlas_draw(glyph_atlas_entry* e, float x, float y, uint32_t c, int fontsize) {
+	const auto& r = e->uv_rect;
+	const float w = (float)e->atlas_img->width, h = (float)e->atlas_img->height;
+	return {glyph_draw_cmd::RASTER, e, {x,y}, {(float)r.z,(float)r.w},
+		{r.x/w, r.y/h, (r.x+r.z)/w, (r.y+r.w)/h}, c, fontsize};
 }
 void text_draw_list::push_vector(glyph_atlas_entry* e, float x, float y, uint32_t c) {
 	cmds.push_back({ glyph_draw_cmd::VECTOR, e, {x,y}, {}, {}, c ,fontsize });
@@ -2981,7 +3005,8 @@ void vg_text_run_cx::shape_segment(int u16_start, int u16_len, int  dir0, hb_fon
 	out.width_px = x;
 }
 
-void vg_text_run_cx::populate_draw_list(text_draw_list& list, float origin_x, float origin_y, uint32_t color, render_mode mode)
+void vg_text_run_cx::populate_draw_list(text_draw_list& list, float origin_x, float origin_y, uint32_t color, render_mode mode,
+	bool colr_enabled, const ovg_colr_test_options* colr_test)
 {
 	float pen_x = origin_x;
 	float pen_y = origin_y;
@@ -2993,7 +3018,16 @@ void vg_text_run_cx::populate_draw_list(text_draw_list& list, float origin_x, fl
 			auto* e = g.cache_entry;
 			float x = pen_x + g.x_offset;
 			float y = pen_y + g.y_offset;
-			if (mode == COLOR_BODY && e->colr && !e->atlas_img) {
+			const auto profile = colr_enabled && mode == COLOR_BODY && e->colr
+				? ovg_colr::approve(e->font, g.glyph_id, colr_test) : ovg_colr::profile::none;
+			if (profile != ovg_colr::profile::none) {
+				// Do not rasterize a large glyph speculatively. The consumer
+				// constructs the unchanged O1 command only if O2 fails.
+				list.candidate_cache = _cache;
+				list.cmds.push_back({glyph_draw_cmd::COLR_CANDIDATE, e, {x,y}, {g.x_advance,0}, {}, color,
+					_fontsize, {}, g.glyph_id, static_cast<uint8_t>(profile)});
+			}
+			else if (mode == COLOR_BODY && e->colr && !e->atlas_img) {
 				auto tile = _cache->get_color_tile(e->font, g.glyph_id, _fontsize);
 				const auto type = tile ? glyph_draw_cmd::COLOR_TILE : glyph_draw_cmd::MISSING_COLOR;
 				list.has_color_fallback = true;
@@ -3005,17 +3039,7 @@ void vg_text_run_cx::populate_draw_list(text_draw_list& list, float origin_x, fl
 				}
 			}
 			else if (e->atlas_img) {
-				float w = (float)e->uv_rect.z;
-				float h = (float)e->uv_rect.w;
-				float atlas_w = (float)e->atlas_img->width;
-				float atlas_h = (float)e->atlas_img->height;
-				glm::vec4 uv(
-					(float)e->uv_rect.x / atlas_w,
-					(float)e->uv_rect.y / atlas_h,
-					(float)(e->uv_rect.x + e->uv_rect.z) / atlas_w,
-					(float)(e->uv_rect.y + e->uv_rect.w) / atlas_h
-				);
-				list.push_raster(e, x, y, w, h, uv, color);
+				list.cmds.push_back(glyph_atlas_draw(e, x, y, color, _fontsize));
 			}
 			pen_x += g.x_advance;
 		}

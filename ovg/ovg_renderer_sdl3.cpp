@@ -39,6 +39,8 @@ shader规则：
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
+#include "ovg_colr.h"
+#include "ovg_colr_sdl3.h"
 
 #include <array>
 #include <map>
@@ -57,6 +59,7 @@ shader规则：
 #define OVG_HAS_VULKAN_HEADERS 0
 #endif
 #include "ovg_renderer_sdl3.h"
+#include "ovg_colr_gradient.h"
 #include "ovg_color_glyph_sdl3.h"
  // ========================================================================
  // 着色器 SPIR-V 数据（extern 声明，链接时从 spv 数组引入）
@@ -140,6 +143,8 @@ struct sdl3gpu_texture {
 	SDL_GPUSampler* sampler = nullptr;
 	SDL_GPUDevice* device = nullptr;
 	SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+	SDL_GPUTextureUsageFlags usage = 0;
+	SDL_GPUSampleCount samples = SDL_GPU_SAMPLECOUNT_1;
 	int                  width = 0;
 	int                  height = 0;
 	uint32_t             references = 0;
@@ -259,6 +264,7 @@ struct upload_desc_t {
 	uint32_t w, h;       /* 目标区域尺寸（0 = 整张） */
 	vg_image_t* img;
 	bool is_copy_rect;		// 是否从区域复制
+	bool* upload_pending;  // Private-frame descriptor; cleared only when an upload is encoded.
 };
 
 // 渲染上下文
@@ -866,6 +872,7 @@ static sdl3gpu_texture* new_texture(sdl3gpu_texture* tex, ovg_device_t* dev, SDL
 	info.sample_count = SDL_GPU_SAMPLECOUNT_1;
 	info.usage = extraUsage ? extraUsage : SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
 
+	tex->usage = info.usage;
 	tex->device = dev->gpuDevice;
 	tex->texture = SDL_CreateGPUTexture(dev->gpuDevice, &info);
 	if (!tex->texture)
@@ -891,6 +898,8 @@ static sdl3gpu_texture* new_msaa_texture(sdl3gpu_texture* tex, ovg_device_t* dev
 	info.sample_count = samples;
 	info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
 
+	tex->usage = info.usage;
+	tex->samples = samples;
 	tex->device = dev->gpuDevice;
 	tex->texture = SDL_CreateGPUTexture(dev->gpuDevice, &info);
 	if (!tex->texture)
@@ -916,6 +925,8 @@ static sdl3gpu_texture* new_depth_stencil_texture(sdl3gpu_texture* tex, ovg_devi
 	info.num_levels = 1;
 	info.sample_count = samples;
 	info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+	tex->usage = info.usage;
+	tex->samples = samples;
 	tex->device = dev->gpuDevice;
 	tex->texture = SDL_CreateGPUTexture(dev->gpuDevice, &info);
 	if (!tex->texture)
@@ -1971,6 +1982,86 @@ SDL_GPUTexture* ovg_fbo_color_texture(vg_fbo_t* fbo) {
 	return nullptr;
 }
 
+static bool colr_offscreen_bound(const vg_fbo_t* fbo) {
+	if (!fbo || fbo->window || fbo->swapchain || !fbo->width || !fbo->height ||
+		!fbo->ctx || !fbo->ctx->device || fbo->ctx->currentCmdBuf || fbo->ctx->pass)
+		return false;
+	const auto* ctx = fbo->ctx;
+	const auto* device = ctx->device->gpuDevice;
+	const auto matches = [fbo, device](const sdl3gpu_texture* tex, SDL_GPUTextureFormat format,
+		SDL_GPUTextureUsageFlags usage, SDL_GPUSampleCount samples) {
+		return device && tex && tex->texture && tex->owns_texture && tex->device == device &&
+			tex->format == format && (tex->usage & usage) && tex->samples == samples &&
+			tex->width > 0 && static_cast<uint32_t>(tex->width) == fbo->width &&
+			tex->height > 0 && static_cast<uint32_t>(tex->height) == fbo->height;
+	};
+	// The context's pipelines have fixed color/depth formats and sample count.
+	return matches(fbo->colorTex, ctx->colorFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, SDL_GPU_SAMPLECOUNT_1) &&
+		matches(fbo->depthStencilTex, ctx->depthFormat, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, ctx->samples) &&
+		(ctx->samples == SDL_GPU_SAMPLECOUNT_1 ? !fbo->colorTexMS :
+			matches(fbo->colorTexMS, ctx->colorFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, ctx->samples));
+}
+
+static bool colr_pipelines_ready(const ovg_ctx_t* ctx) {
+	// OVER tests the stencil bit written by the normal clip/reset commands.
+	return ctx->pipeOVER && ctx->pipeClipping && ctx->pipeStencilClear;
+}
+
+bool ovg_colr_target_eligible(vg_fbo_t* fbo, bool srgb_byte_blend) {
+	// With MSAA the pass renders to colorTexMS, and colorTex is the resolve.
+	return srgb_byte_blend && colr_offscreen_bound(fbo) && colr_pipelines_ready(fbo->ctx) &&
+		fbo->colorTex->format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM &&
+		(fbo->depthStencilTex->format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT ||
+			fbo->depthStencilTex->format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT);
+}
+
+static bool ovg_render_frame_impl(ovg_ctx_t*, ovg_draw_data_t*, size_t, bool scoped, bool fail_upload);
+
+void ovg_colr_render_sdl3(rvg_t* rvg, vg_fbo_t* fbo, bool srgb_byte_blend,
+	void (*draw)(void*, rvg_t*), void* user, const ovg_colr_sdl3_observer* observer) {
+	if (!rvg || !draw) return;
+
+	struct retained_fbo {
+		vg_fbo_t value = {};
+		~retained_fbo() { free_vgfbo_sdl3(&value); }
+	} retained;
+	if (colr_offscreen_bound(fbo)) {
+		retained.value = *fbo;
+		for (auto* tex : {retained.value.colorTex, retained.value.colorTexMS, retained.value.depthStencilTex})
+			if (tex) ++tex->references;
+	}
+	auto* target = retained.value.ctx ? &retained.value : nullptr;
+	struct callbacks {
+		void (*draw)(void*, rvg_t*);
+		void* user;
+		ovg_colr_sdl3_observer observer;
+		bool submit;
+	} cb{draw, user, observer ? *observer : ovg_colr_sdl3_observer{},
+		target && colr_pipelines_ready(target->ctx)};
+	ovg_colr_encode_frame(rvg, target, ovg_colr_target_eligible(target, srgb_byte_blend),
+		[](void* opaque, rvg_t* canvas) {
+			auto& cb = *static_cast<callbacks*>(opaque);
+			cb.draw(cb.user, canvas);
+		},
+		[](void* opaque, ovg_draw_data_t& data) {
+			auto& cb = *static_cast<callbacks*>(opaque);
+			if (cb.observer.inspect) {
+				cb.observer.inspect(cb.user, data);
+				return false;
+			}
+			if (!cb.submit) return false;
+			auto* ctx = data.fbo->ctx;
+			if (ctx->currentCmdBuf || ctx->pass) return false;
+			// Do not retain pointers to the stack FBO or the frame's upload descriptors.
+			struct clear_scratch {
+				ovg_ctx_t* ctx;
+				~clear_scratch() { ctx->_fbo_data.clear(); ctx->_uploads.clear(); }
+			} clear{ctx};
+			return ovg_render_frame_impl(ctx, &data, 1, true,
+				cb.observer.options && cb.observer.options->fail_atlas_upload);
+		}, &cb, cb.observer.options);
+}
+
 void free_vgfbo_sdl3(vg_fbo_t* fbo) {
 	if (!fbo) return;
 	if (fbo->colorTex) { destroy_texture((sdl3gpu_texture*)fbo->colorTex);     fbo->colorTex = nullptr; }
@@ -2384,25 +2475,40 @@ void draw_vg(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcmd_t* c, SDL_Rect* cucli
 				}
 			}
 		}
-		if (t->pattern && t->pattern->data) {
-			auto src = (vg_gradient_t*)t->pattern->data;
+		if (t->pattern && t->pattern->data &&
+			t->pattern->type != vg_pattern_type_t::VG_PATTERN_TYPE_SURFACE) {
+			const auto* src = static_cast<const vg_gradient_t*>(t->pattern->data);
 			grad_cache_key_t key;
 			key.src = src;
 			key.frame = (uint32_t)fbo->ctx->fxFrame;
 			key.type = (int)t->pattern->type;
-			key.hasMatrix = t->pattern->hasMatrix;
-			key.patmat = t->pattern->hasMatrix ? t->pattern->matrix : glm::mat3x2(1.0f);
-			key.vmat = pc.mat;
+			const bool colr = key.type == vg_pattern_type_t::VG_PATTERN_TYPE_LINEAR &&
+				src->type == ovg_colr_linear;
+			if (colr) {
+				// Affine t is in UV.x; the uploaded color line is independent of both matrices.
+				key.type = ovg_colr_linear;
+				pc.fsq_patternType = (pc.fsq_patternType & FULLSCREEN_BIT) | ovg_colr_linear;
+			}
+			else {
+				key.hasMatrix = t->pattern->hasMatrix;
+				key.patmat = t->pattern->hasMatrix ? t->pattern->matrix : glm::mat3x2(1.0f);
+				key.vmat = pc.mat;
+			}
 			if (fbo->ctx->gradDirty || !(fbo->ctx->gradKey == key)) {
-				vg_gradient_t gr = *src;
-				ovg_mul_pat(&gr, key.type, pc.mat, key.patmat, key.hasMatrix);
+				if (colr) {
+					SDL_PushGPUFragmentUniformData(fbo->cmd, 0, src, sizeof(*src));
+				}
+				else {
+					vg_gradient_t gr = *src;
+					ovg_mul_pat(&gr, key.type, pc.mat, key.patmat, key.hasMatrix);
+					SDL_PushGPUFragmentUniformData(fbo->cmd, 0, &gr, sizeof(gr));
+				}
 				fbo->ctx->gradKey = key;
 				fbo->ctx->gradDirty = false;
-				SDL_PushGPUFragmentUniformData(fbo->cmd, 0, &gr, sizeof(vg_gradient_t));
 			}
 		}
 		else {
-			// 纯色：零渐变与变换无关，键保持默认（除帧号外全零），同一帧内只推一次
+			// 纯色和纹理不使用渐变 UBO；零渐变与变换无关。
 			grad_cache_key_t key;
 			key.frame = (uint32_t)fbo->ctx->fxFrame;
 			if (fbo->ctx->gradDirty || !(fbo->ctx->gradKey == key)) {
@@ -2579,7 +2685,8 @@ typedef struct {
  *   - descs[i].pixels 必须在本次调用期间保持有效（在 Submit 之前）
  *   - 所有 dst_texture 属于同一个 SDL_GPUDevice
  */
-upload_result_t upload_pixels_batched(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, const upload_desc_t* descs, uint32_t count);
+upload_result_t upload_pixels_batched(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, const upload_desc_t* descs,
+	uint32_t count, bool fail_upload = false);
 
 uint32_t format_bpp(vg_format_t fmt) {
 	switch (fmt) {
@@ -2595,7 +2702,8 @@ uint32_t format_bpp(vg_format_t fmt) {
 	}
 }
 
-upload_result_t upload_pixels_batched(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, const upload_desc_t* descs, uint32_t count)
+upload_result_t upload_pixels_batched(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
+	const upload_desc_t* descs, uint32_t count, bool fail_upload)
 {
 	upload_result_t result = { 0, 0 };
 	SDL_GPUDevice* device = ctx->device->gpuDevice;
@@ -2681,7 +2789,7 @@ upload_result_t upload_pixels_batched(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
 		.size = total_size,
 	};
-	SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device, &ti);
+	SDL_GPUTransferBuffer* tb = fail_upload ? nullptr : SDL_CreateGPUTransferBuffer(device, &ti);
 	if (!tb) return result;
 
 	/* ── 3. 映射一次，逐张拷贝（各自按 gpu_offset / gpu_row_bytes 落位） ── */
@@ -2707,11 +2815,20 @@ upload_result_t upload_pixels_batched(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		}
 		SDL_UnmapGPUTransferBuffer(device, tb);
 	}
+	else {
+		SDL_ReleaseGPUTransferBuffer(device, tb);
+		return result;
+	}
 
 	/* ── 4. 一个 CopyPass，全部上传（offset 寻址） ── */
 	bool own_cmd = (cmd == NULL);
 	if (own_cmd) cmd = SDL_AcquireGPUCommandBuffer(device);
-	SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+	SDL_GPUCopyPass* cp = cmd ? SDL_BeginGPUCopyPass(cmd) : nullptr;
+	if (!cp) {
+		if (own_cmd && cmd) SDL_CancelGPUCommandBuffer(cmd);
+		SDL_ReleaseGPUTransferBuffer(device, tb);
+		return result;
+	}
 
 	for (uint32_t i = 0; i < count; i++) {
 		if (items[i].copy_h == 0) continue;
@@ -2733,6 +2850,7 @@ upload_result_t upload_pixels_batched(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 			.d = 1,
 		};
 		SDL_UploadToGPUTexture(cp, &src, &dst, false);
+		if (d->upload_pending) *d->upload_pending = false;
 		result.submitted++;
 	}
 
@@ -2783,7 +2901,7 @@ void deferred_free_advance(ovg_ctx_t* r) {
 	recycle_fx_sets(r);
 }
 
-int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd) {
+int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd, bool scoped, bool fail_upload) {
 	int errornum = 0;
 	for (size_t y = 0; y < kd->pipeinfo_count; y++)
 	{
@@ -2816,14 +2934,14 @@ int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd)
 		if (tex && !tex->owns_texture)
 		{
 			it->is_destroy = false;
-			it->dirty = false;
+			if (!scoped) it->dirty = false;
 			continue;
 		}
 		if (tex && it->is_destroy && tex != ctx->device->emptyTexture)
 		{
 			ctx->texq.push(tex);
 			it->is_destroy = false;  // 只入队一次，避免每帧重复销毁
-			it->dirty = false;
+			if (!scoped) it->dirty = false;
 			it->img->id = 0;         // 句柄失效，等待下一次 image_update 重建
 			continue;
 		}
@@ -2854,10 +2972,11 @@ int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd)
 		d.w = it->w, d.h = it->h;       /* 目标区域尺寸（0 = 整张） */
 		d.is_copy_rect = !it->is_copy;
 		d.img = it->img;
+		if (scoped) d.upload_pending = &it->dirty;
 		uploads.push_back(d);
-		it->dirty = false;   // 已排队上传，清除脏标记
+		if (!scoped) it->dirty = false;
 	}
-	upload_result_t hr = upload_pixels_batched(ctx, cmd, uploads.data(), uploads.size());
+	upload_pixels_batched(ctx, cmd, uploads.data(), uploads.size(), fail_upload);
 	return errornum;
 }
 
@@ -3166,16 +3285,17 @@ static void prepare_effect(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 		(e.type == VG_EFFECT_INNER_GLOW) ? 1 : 2;
 }
 
-void ovg_render_frame(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count)
+static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count,
+	bool scoped, bool fail_upload)
 {
-	if (!ctx /*|| !fbo */ || !data || !count)return;
+	if (!ctx || !data || !count)return false;
 
 	auto cmd = ctx->currentCmdBuf;
 	if (!cmd) {
 		cmd = SDL_AcquireGPUCommandBuffer(ctx->device->gpuDevice);
 
 	}
-	if (!cmd)return;
+	if (!cmd)return false;
 	ctx->fxFrame++;
 	ctx->fxPrevFrameBytes = ctx->fxFrameBytes;
 	ctx->fxFrameBytes = 0;
@@ -3203,12 +3323,12 @@ void ovg_render_frame(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count)
 		total_ibo += data[i].i_count * sizeof(uint32_t);
 		total_ibo += data[i].ig_count * sizeof(uint32_t);
 		total_ssbo += data[i].instance_count * sizeof(glm::mat4);
-		errornum += build_devres(ctx, cmd, kd);
+		errornum += build_devres(ctx, cmd, kd, scoped, fail_upload);
 	}
 	if (tfb.empty()) {
 		SDL_CancelGPUCommandBuffer(cmd);
 		ctx->currentCmdBuf = nullptr;
-		return;
+		return false;
 	}
 	if (errornum)
 		SDL_LogError(SDL_LOG_CATEGORY_GPU, "ovg_render_frame: %d device resource(s) failed to build", errornum);
@@ -3312,6 +3432,12 @@ void ovg_render_frame(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count)
 	for (auto& s : ctx->fxUsed)
 		ctx->fxPending.push_back(s);
 	ctx->fxUsed.clear();
+	return ctx->tex_free_fence != nullptr;
+}
+
+void ovg_render_frame(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t count)
+{
+	ovg_render_frame_impl(ctx, data, count, false, false);
 }
 
 void ovg_fx_get_stats(ovg_ctx_t* ctx, ovg_fx_stats_t* out)

@@ -5,7 +5,9 @@ FILE(GLOB_RECURSE TESS2_SRC
 set(OVG_SOURCES 
     ovg.cpp
     ${TESS2_SRC}
-    ovg_fonts.cpp   
+    ovg_fonts.cpp
+    ovg_colr_collect.cpp
+    ovg_colr_mesh.cpp
 )
 
 if(OVG_ENABLE_SDL3_GPURenderer)
