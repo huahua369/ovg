@@ -2216,6 +2216,7 @@ struct rvg_cx :public rvg_t {
 	bool text_gradient_recording_rejected = false;
 	bool text_gradient_frame = false;
 	bool text_gradient_enabled = false;
+	ovg_text_gradient_frame_metrics* text_gradient_metrics = nullptr;
 	unsigned text_gradient_attempts = 0;
 	size_t text_gradient_vertices = 0, text_gradient_indices = 0;
 	bool colr_frame_active = false;
@@ -4706,7 +4707,7 @@ ovg_draw_data_t get_draw_list(rvg_t* p0)
 
 static bool encode_offscreen_text_frame(rvg_t* rvg, vg_fbo_t* fbo, bool colr_eligible, bool gradient_eligible, bool gradient_frame,
 	void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user,
-	const ovg_colr_test_options* test)
+	const ovg_colr_test_options* test, ovg_text_gradient_frame_metrics* metrics = nullptr)
 {
 	auto* dc = static_cast<rvg_cx*>(rvg);
 	if (!dc || !draw || !consume || dc->colr_frame_active || dc->_recording || !dc->cmdlist.empty()) return false;
@@ -4716,6 +4717,7 @@ static bool encode_offscreen_text_frame(rvg_t* rvg, vg_fbo_t* fbo, bool colr_eli
 	dc->colr_enabled = fbo && colr_eligible;
 	dc->text_gradient_frame = gradient_frame;
 	dc->text_gradient_enabled = fbo && gradient_eligible;
+	dc->text_gradient_metrics = metrics;
 	dc->colr_test = test;
 	dc->curClip = {};
 	struct release_frame {
@@ -4724,6 +4726,7 @@ static bool encode_offscreen_text_frame(rvg_t* rvg, vg_fbo_t* fbo, bool colr_eli
 			dc->colr_enabled = false;
 			dc->text_gradient_frame = false;
 			dc->text_gradient_enabled = false;
+			dc->text_gradient_metrics = nullptr;
 			dc->colr_test = nullptr;
 			dc->clear_all();
 			dc->colr_frame_active = false;
@@ -4754,6 +4757,13 @@ bool ovg_encode_text_gradient_frame(rvg_t* rvg, vg_fbo_t* fbo, bool eligible, bo
 	void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user)
 {
 	return fbo && encode_offscreen_text_frame(rvg, fbo, colr_eligible, eligible, true, draw, consume, user, nullptr);
+}
+
+bool ovg_encode_text_gradient_frame_measured(rvg_t* rvg, vg_fbo_t* fbo, bool eligible,
+	void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user,
+	ovg_text_gradient_frame_metrics& metrics)
+{
+	return fbo && encode_offscreen_text_frame(rvg, fbo, false, eligible, true, draw, consume, user, nullptr, &metrics);
 }
 
 bool ovg_get_scoped_atlas(rvg_t* rvg, vg_image_t* image, ovg_scoped_atlas& out)
@@ -8108,6 +8118,15 @@ void ovg_ctx_cx::submit_draw_list(rvg_t* rvg, const text_draw_list* list, text_g
 	cb->set_geom_state(rvg, &info2d, &mat);
 
 	submit_text_glyphs(cb, rvg, batches, list, gradient);
+	if (auto* metrics = static_cast<rvg_cx*>(rvg)->text_gradient_metrics) {
+		// Batch storage is retained across submissions; count capacity, not
+		// the sum across labels that each reuse this storage.
+		size_t bytes = 0;
+		for (const auto& [image, batch] : batches.batches())
+			bytes += (batch.verts.capacity() + batch.uvs.capacity()) * sizeof(float) +
+				batch.colors.capacity() * sizeof(uint32_t) + batch.idx.capacity() * sizeof(uint16_t);
+		metrics->raster_batch_capacity_bytes = (std::max)(metrics->raster_batch_capacity_bytes, bytes);
+	}
 }
 void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_run_cx* run,
 	const ovg_text_gradient* brush = nullptr, const ovg_text_gradient_test_options* test = nullptr)
@@ -8185,6 +8204,16 @@ void vg_add_text_run(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, vg_text_ru
 				text_gradient_draw gradient(dc->ac, test);
 				ctxp->submit_draw_list(rvg, &main_list,
 					gradient.prepare(*dc, *run, aligned, *brush) ? &gradient : nullptr);
+				if (auto* metrics = dc->text_gradient_metrics) {
+					const auto& mesh = gradient.mesh;
+					const auto mesh_bytes = mesh.vertices.capacity() * sizeof(ovgVertex) +
+						mesh.indices.capacity() * sizeof(uint32_t) +
+						mesh.layers.capacity() * sizeof(ovg_colr::mesh_layer);
+					metrics->gradient_mesh_capacity_peak_bytes =
+						(std::max)(metrics->gradient_mesh_capacity_peak_bytes, mesh_bytes);
+					metrics->gradient_arena_peak_bytes = (std::max)(metrics->gradient_arena_peak_bytes,
+						gradient.workspace.arena.capacity() * sizeof(std::max_align_t));
+				}
 			} else {
 				submit_draw_list(*ctxp, rvg, &main_list);
 			}
@@ -8205,8 +8234,12 @@ void vg_add_text(ovg_canvas_cb* ocb, ovg_ctx_cb* ctx, rvg_t* rvg, text_st_t* p, 
 
 	// ── 1. shape：按文本/字体缓存，命中时不再重复 ICU/HarfBuzz ──
 	vg_text_run_cx* run = nullptr;
-	if (ctxp)
-		run = ctxp->text_cache.get(p, ts, box);
+	if (ctxp) {
+		auto* metrics = rvg ? static_cast<rvg_cx*>(rvg)->text_gradient_metrics : nullptr;
+		bool shaped = false;
+		run = ctxp->text_cache.get(p, ts, box, metrics ? &shaped : nullptr);
+		if (metrics && shaped) ++metrics->shape_misses;
+	}
 	else if (ocbp)
 		run = ocbp->text_cache.get(p, ts, box);
 	if (!run || run->glyph_count() == 0)
@@ -8227,7 +8260,11 @@ void ovg_add_text_gradient(rvg_t* rvg, text_st_t* text, text_style_t* style, tex
 	// A temporary solid fallback is not a replayable substitute for a valid
 	// request. Mark the interval even if no O3 geometry can be produced.
 	if (brush && dc->_recording) dc->text_gradient_recording_rejected = true;
-	auto* run = ctx->text_cache.get(text, style, box, stats ? &stats->shaped : nullptr);
+	auto* metrics = dc->text_gradient_metrics;
+	bool measured_shape = false;
+	auto* shaped = stats ? &stats->shaped : (metrics ? &measured_shape : nullptr);
+	auto* run = ctx->text_cache.get(text, style, box, shaped);
+	if (metrics && *shaped) ++metrics->shape_misses;
 	if (!run || !run->glyph_count()) return;
 
 	// Old stroke/effects and the old outline fallback are part of this call,

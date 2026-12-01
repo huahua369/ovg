@@ -45,9 +45,29 @@ bool ovg_text_gradient_render_sdl3(rvg_t*, vg_fbo_t*, bool srgb_byte_blend,
 bool vgpu_text_gradient_render_sdl3(rvg_t*, vg_fbo_t*, bool srgb_byte_blend,
     void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false);
 
+// Opt-in O3 benchmark instrumentation, not an installed API. Counts primary
+// render-pass draws (not effect passes); the benchmark supplies only text.
+// Bytes are logical payloads or the specified CPU scratch capacities, not
+// allocator/driver residency. Uniform bytes count pushes in main render passes.
+// Timings are host elapsed time, not GPU time.
+struct ovg_text_gradient_frame_metrics {
+    double encode_us{}, submit_host_us{};
+    size_t shape_misses{}, gradient_arena_peak_bytes{}, gradient_mesh_capacity_peak_bytes{};
+    size_t raster_batch_capacity_bytes{};
+    size_t primary_draws{}, gradient_draws{}, atlas_draws{}, atlas_indices{};
+    size_t vertex_payload_bytes{}, index_payload_bytes{};
+    size_t vertex_uniform_bytes{}, fragment_uniform_bytes{}, geometry_pipeline_creations{};
+    size_t gpu_atlas_nominal_bytes{}, atlas_upload_bytes{};
+};
+bool vgpu_text_gradient_render_sdl3_measured(rvg_t*, vg_fbo_t*, bool srgb_byte_blend,
+    void(*draw)(void*, rvg_t*), void* user, ovg_text_gradient_frame_metrics&);
+
 // Internal renderer-to-encoder bridge. Neither target nor frame pointers may escape.
 bool ovg_encode_text_gradient_frame(rvg_t*, vg_fbo_t*, bool eligible, bool colr_eligible,
     void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user);
+bool ovg_encode_text_gradient_frame_measured(rvg_t*, vg_fbo_t*, bool eligible,
+    void(*draw)(void*, rvg_t*), bool(*consume)(void*, ovg_draw_data_t&), void* user,
+    ovg_text_gradient_frame_metrics&);
 
 // Private upload descriptors carry a full atlas page plus its stable lifetime
 // and content revision. A renderer must not key this cache by legacy image id.
