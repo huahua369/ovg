@@ -42,16 +42,34 @@ void ovg_add_text_gradient(rvg_t*, text_st_t*, text_style_t*, text_box_rt*, cons
 // ordinary canvas/renderer path for e.g. swapchains. A usable but ineligible
 // target still submits the frame, without O3. The callback must not reenter a
 // renderer or clear the canvas. Keep the canvas, backend context/device alive.
+// A Vulkan submission/cancellation error requiring a device rebuild is not
+// a recoverable atlas retry; callers must rebuild the GPU device.
 // Explicit O2 opt-in is separate from O3 eligibility.
 // Optional test sink counts actual mask draws/indices recorded by the backend,
 // not prepared glyphs. Use the counts only when the frame submits successfully.
 struct ovg_text_atlas_draw_counts {
     size_t draws{}, indices{};
 };
+struct SDL_GPUTexture;
+struct ovg_text_atlas_upload_counts {
+    size_t full_copies{}, partial_copies{}, bytes{}; // Encoded logical texel bytes, not staging capacity.
+    bool previous_frame_in_flight{}; // Queried after encoding copies, before the main pass.
+    SDL_GPUTexture* first_partial_texture{}; // Borrowed until its renderer or resident page is retired.
+    size_t quarantined_staging_slots{}; // VGUI only, after a fatal error.
+};
+struct ovg_text_atlas_test_options {
+    ovg_text_atlas_upload_counts* uploads{};
+    bool force_full{};           // Full-copy pixel oracle; unchanged pages still skip.
+    bool cancel_after_uploads{}; // Cancel before the main pass, after copy commands have been encoded.
+    bool submit_copies_only{};   // Submit with a real fence but don't start the main pass.
+    bool simulate_failed_cancel{}; // With cancel_after_uploads: cancel safely, then exercise device quarantine.
+};
 bool ovg_text_gradient_render_sdl3(rvg_t*, vg_fbo_t*, bool srgb_byte_blend,
-    void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false, ovg_text_atlas_draw_counts* = nullptr);
+    void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false, ovg_text_atlas_draw_counts* = nullptr,
+    const ovg_text_atlas_test_options* = nullptr);
 bool vgpu_text_gradient_render_sdl3(rvg_t*, vg_fbo_t*, bool srgb_byte_blend,
-    void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false, ovg_text_atlas_draw_counts* = nullptr);
+    void(*draw)(void*, rvg_t*), void* user, bool enable_colr = false, ovg_text_atlas_draw_counts* = nullptr,
+    const ovg_text_atlas_test_options* = nullptr);
 
 // Opt-in O3 benchmark instrumentation, not an installed API. Counts primary
 // render-pass draws (not effect passes); the benchmark supplies only text.
@@ -85,6 +103,7 @@ struct ovg_scoped_atlas {
     std::weak_ptr<ovg_image_data> owner;
     uint64_t revision;
     const ovg::atlas_page_changes* changes; // Borrowed only during the synchronous consumer callback.
+    bool raster_scoped; // Ordinary geometry selected a scoped descriptor at encoding time.
 };
 bool ovg_get_scoped_atlas(rvg_t*, vg_image_t*, ovg_scoped_atlas&);
 

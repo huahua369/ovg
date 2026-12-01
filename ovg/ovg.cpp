@@ -2193,7 +2193,8 @@ struct rvg_cx :public rvg_t {
 	vg_map<vg_image_t*, vg_image_desc_t> _images;
 	vg_vector<vg_image_desc_t*> _images_up;
 	std::unordered_map<vg_image_t*, std::shared_ptr<ovg_color_tile>> color_tiles;
-	std::unordered_map<vg_image_t*, ovg::atlas_page_ref> colr_atlases;
+	struct retained_atlas : ovg::atlas_page_ref { bool raster_scoped = false; };
+	std::unordered_map<vg_image_t*, retained_atlas> colr_atlases;
 
 	// 23d
 	geom_primitive gps;
@@ -4769,7 +4770,7 @@ bool ovg_get_scoped_atlas(rvg_t* rvg, vg_image_t* image, ovg_scoped_atlas& out)
 	if (!dc || !dc->text_gradient_frame) return false;
 	const auto it = dc->colr_atlases.find(image);
 	if (it == dc->colr_atlases.end() || !it->second.changes) return false;
-	out = {it->second.image, it->second.changes->revision(), it->second.changes};
+	out = {it->second.image, it->second.changes->revision(), it->second.changes, it->second.raster_scoped};
 	return true;
 }
 
@@ -7315,7 +7316,7 @@ static bool retain_text_atlas(rvg_cx& dc, const glyph_atlas_entry& entry)
 	if (dc.colr_atlases.contains(entry.atlas_img)) return true;
 	auto atlas = ovg::retain_glyph_atlas_page(entry);
 	if (!atlas.image) return false;
-	dc.colr_atlases.emplace(entry.atlas_img, std::move(atlas));
+	dc.colr_atlases.emplace(entry.atlas_img, rvg_cx::retained_atlas{std::move(atlas)});
 	return true;
 }
 
@@ -7400,6 +7401,13 @@ void submit_raster_batches(CB* cb, rvg_t* rvg, text_raster_cache& cache)
 
 		auto img = (ovg_image_data*)atlas_img;
 		queue_text_atlas(*dc, *img, [cb,rvg](auto* page, auto* desc) { cb->image_update(rvg, page, desc); });
+		if (dc->text_gradient_frame) {
+			const auto retained = dc->colr_atlases.find(img);
+			const auto desc = dc->_images.find(img);
+			if (retained != dc->colr_atlases.end() && desc != dc->_images.end() &&
+				desc->second.idx == ovg_scoped_atlas_tag)
+				retained->second.raster_scoped = true;
+		}
 		cb->add_geometry(
 			rvg, img,
 			b.verts.data(), sizeof(float) * 2,
