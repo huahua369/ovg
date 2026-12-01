@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 hua; SPDX-License-Identifier: MIT
 # Adapted from VGUI's sample/res/fonts/ovg-color-glyph-fixture/regenerate.py.
-"""Build or verify the self-drawn OVG COLR O2.2 fixtures (FontTools 4.61.1)."""
+"""Build or verify the self-drawn OVG COLR fixtures (FontTools 4.61.1)."""
 
 import argparse
 import hashlib
@@ -10,6 +10,7 @@ from pathlib import Path
 
 import fontTools
 from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib.tables.otTables import CompositeMode, ExtendMode, PaintFormat
 
@@ -24,10 +25,14 @@ TIMESTAMP = 3_785_529_600  # 2023-12-16 00:00:00 UTC, seconds since 1904-01-01.
 UPEM = 1000
 INK = (100, 0, 900, 700)
 ROOT_CLIP = (0, -100, 1000, 800)
+A_CONTOURS = (((100, 0), (325, 700), (675, 700), (900, 0), (700, 0),
+               (650, 160), (350, 160), (300, 0)),
+              ((407, 340), (593, 340), (535, 525), (465, 525)))
 CMAP = {0x41: "A", 0x1F600: "emojiGradient", 0x1F603: "emojiLayers", 0x1F604: "emojiEmpty"}
 RED, BLUE, GREEN, BLACK, WHITE, MID = range(6)
 PALETTE = [(1, 0, 0, 1), (0, 0, 1, 1), (0, 1, 0, 1), (0, 0, 0, 1), (1, 1, 1, 1),
            (128 / 255, 64 / 255, 192 / 255, 1)]
+SOLID_LAYERS = [("colorBox", RED), ("v0Accent", BLUE)]
 
 
 def polygon(pen, first, *rest):
@@ -44,8 +49,12 @@ def outline(*contours):
     return pen.glyph()
 
 
+def box_contour(x0, y0, x1, y1):
+    return ((x0, y0), (x0, y1), (x1, y1), (x1, y0))
+
+
 def rectangle(x0, y0, x1, y1):
-    return outline(((x0, y0), (x0, y1), (x1, y1), (x1, y0)))
+    return outline(box_contour(x0, y0, x1, y1))
 
 
 def curved_accent():
@@ -83,12 +92,13 @@ def translate(paint, dx, dy):
 ANCHORS = (200, 200, 800, 200, 500, 500)
 
 
-def linear(count=3, anchors=ANCHORS):
-    if count == 3:
-        stops = [(0.0, BLACK, 1.0), (0.5, MID, 1.0), (1.0, WHITE, 0.5)]
-    else:
-        stops = [(i / (count - 1), WHITE if i % 2 else BLACK, 0.5 if i % 2 else 1.0)
-                 for i in range(count)]
+def linear(count=3, anchors=ANCHORS, stops=None):
+    if stops is None:
+        if count == 3:
+            stops = [(0.0, BLACK, 1.0), (0.5, MID, 1.0), (1.0, WHITE, 0.5)]
+        else:
+            stops = [(i / (count - 1), WHITE if i % 2 else BLACK, 0.5 if i % 2 else 1.0)
+                     for i in range(count)]
     return {
         "Format": PaintFormat.PaintLinearGradient,
         "ColorLine": {
@@ -100,8 +110,8 @@ def linear(count=3, anchors=ANCHORS):
     }
 
 
-def translated_gradient(dx=33, anchors=ANCHORS):
-    gradient = paint_glyph("v1Accent", linear(anchors=anchors))
+def translated_gradient(dx=33, anchors=ANCHORS, stops=None):
+    gradient = paint_glyph("v1Accent", linear(anchors=anchors, stops=stops))
     return translate(translate(gradient, 11, 22), dx, 44)
 
 
@@ -127,12 +137,37 @@ def variants():
     yield "outside-clip.ttf", translated_gradient(dx=433)
 
 
-def build(extra):
+def base_font(glyph_order, *, is_ttf=True):
+    fb = FontBuilder(UPEM, isTTF=is_ttf)
+    fb.font["head"].created = fb.font["head"].modified = TIMESTAMP
+    fb.setupGlyphOrder(list(glyph_order))
+    fb.setupCharacterMap(CMAP)
+    return fb
+
+
+def setup_common(fb, metrics, family=FAMILY, ps_name="OVGCOLRFixture-Regular"):
+    fb.setupHorizontalMetrics(metrics)
+    fb.setupHorizontalHeader(ascent=800, descent=-200)
+    fb.setupNameTable({
+        "copyright": COPYRIGHT,
+        "familyName": family,
+        "styleName": "Regular",
+        "uniqueFontIdentifier": ps_name + ";1.000",
+        "fullName": family + " Regular",
+        "psName": ps_name,
+        "version": "Version 1.000",
+        "licenseDescription": "MIT License; see the accompanying LICENSE.txt.",
+    })
+    fb.setupOS2(version=4, fsSelection=0xC0, sTypoAscender=800, sTypoDescender=-200,
+                sTypoLineGap=0, usWinAscent=800, usWinDescent=200)
+    fb.setupPost()
+    fb.setupCPAL([PALETTE])
+
+
+def build_tt(paint, *, include_v0=True, include_backdrop=True):
     glyphs = {
         ".notdef": outline(),
-        "A": outline(((100, 0), (325, 700), (675, 700), (900, 0), (700, 0),
-                      (650, 160), (350, 160), (300, 0)),
-                     ((407, 340), (593, 340), (535, 525), (465, 525))),
+        "A": outline(*A_CONTOURS),
         "emojiGradient": rectangle(*INK),
         "emojiLayers": rectangle(*INK),
         "emojiEmpty": outline(),
@@ -141,38 +176,68 @@ def build(extra):
         "v1Accent": curved_accent(),
         "emptyAccent": rectangle(550, 350, 800, 600),
     }
-    fb = FontBuilder(UPEM)
-    fb.font["head"].created = fb.font["head"].modified = TIMESTAMP
-    fb.setupGlyphOrder(list(glyphs))
-    fb.setupCharacterMap(CMAP)
+    fb = base_font(glyphs)
     fb.setupGlyf(glyphs)
-    fb.setupHorizontalMetrics({
+    setup_common(fb, {
         name: (600 if name == "A" else 1000, glyph.xMin if glyph.numberOfContours else 0)
         for name, glyph in glyphs.items()
     })
-    fb.setupHorizontalHeader(ascent=800, descent=-200)
-    fb.setupNameTable({
-        "copyright": COPYRIGHT,
-        "familyName": FAMILY,
-        "styleName": "Regular",
-        "uniqueFontIdentifier": "OVGCOLRFixture-Regular;1.000",
-        "fullName": FAMILY + " Regular",
-        "psName": "OVGCOLRFixture-Regular",
-        "version": "Version 1.000",
-        "licenseDescription": "MIT License; see the accompanying LICENSE.txt.",
-    })
-    fb.setupOS2(version=4, fsSelection=0xC0, sTypoAscender=800, sTypoDescender=-200,
-                sTypoLineGap=0, usWinAscent=800, usWinDescent=200)
-    fb.setupPost()
-    fb.setupCPAL([PALETTE])
     # Let FontTools select v1 without converting the legacy v0 record to v1.
-    fb.setupCOLR({
-        "emojiLayers": [("colorBox", RED), ("v0Accent", BLUE)],
-        "emojiEmpty": layers(paint_glyph("colorBox", solid(RED)), extra),
-    }, clipBoxes={"emojiEmpty": ROOT_CLIP})
+    paints = {"emojiLayers": SOLID_LAYERS} if include_v0 else {}
+    paints["emojiEmpty"] = layers(paint_glyph("colorBox", solid(RED)), paint) if include_backdrop else paint
+    fb.setupCOLR(paints, clipBoxes={"emojiEmpty": ROOT_CLIP})
+    return font_bytes(fb)
+
+
+def build_cff():
+    ink_contours = (box_contour(*INK),)
+    contours = {
+        ".notdef": (), "A": A_CONTOURS, "emojiGradient": ink_contours,
+        "emojiLayers": ink_contours, "emojiEmpty": ink_contours,
+        "colorBox": ink_contours, "v0Accent": (),
+    }
+    chars, metrics = {}, {}
+    for name, outlines in contours.items():
+        advance = 600 if name == "A" else 1000
+        pen = T2CharStringPen(advance, None)
+        for contour in outlines:
+            polygon(pen, *contour)
+        lsb = 100 if outlines else 0
+        if name == "v0Accent":
+            pen.moveTo((300, 200))
+            pen.curveTo((260, 300), (260, 400), (300, 500))
+            pen.lineTo((700, 500))
+            pen.lineTo((700, 200))
+            pen.closePath()
+            lsb = 270  # leftmost point of the cubic, at t=1/2
+        chars[name] = pen.getCharString()
+        metrics[name] = (advance, lsb)
+    family, ps_name = "OVG COLR CFF Fallback", "OVGCOLRCFFFallback-Regular"
+    fb = base_font(chars, is_ttf=False)
+    fb.setupCFF(ps_name, {"FullName": family + " Regular", "FamilyName": family, "Weight": "Regular"},
+                chars, {})
+    setup_common(fb, metrics, family, ps_name)
+    fb.setupCOLR({"emojiLayers": SOLID_LAYERS, "emojiEmpty": SOLID_LAYERS})
+    return font_bytes(fb)
+
+
+def font_bytes(fb):
     with io.BytesIO() as result:
         fb.save(result)
         return result.getvalue()
+
+
+def fonts():
+    for name, extra in variants():
+        yield name, build_tt(extra)
+    for name, start, end, end_alpha, include_v0 in (
+        ("gpu-opaque.ttf", BLACK, WHITE, 1.0, False),
+        ("gpu-alpha.ttf", BLACK, WHITE, 0.5, False),
+        ("gpu-transparent.ttf", RED, BLUE, 0.0, True),
+    ):
+        paint = translated_gradient(stops=[(0.0, start, 1.0), (1.0, end, end_alpha)])
+        yield name, build_tt(paint, include_v0=include_v0, include_backdrop=False)
+    yield "gpu-cff-fallback.otf", build_cff()
 
 
 def byte_include(data):
@@ -189,8 +254,7 @@ def main():
     if fontTools.__version__ != FONTTOOLS_VERSION:
         raise SystemExit(f"Expected FontTools {FONTTOOLS_VERSION}; got {fontTools.__version__}")
 
-    for name, extra in variants():
-        data = build(extra)
+    for name, data in fonts():
         path = HERE / name
         if args.check:
             if not path.is_file() or path.read_bytes() != data:

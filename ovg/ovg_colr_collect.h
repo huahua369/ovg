@@ -9,7 +9,7 @@ namespace ovg_colr {
 
 // Exact immutable bytes are checked before looking at the supported paint
 // subset. Profiles describe independently known layers, not the HB result.
-enum class profile { none, layers, gradient, wide };
+enum class profile { none, layers, gradient, wide, pixel_opaque, pixel_alpha, pixel_transparent };
 profile approve(hb_font_t*, uint32_t gid, const ovg_colr_test_options*);
 
 struct outline_command {

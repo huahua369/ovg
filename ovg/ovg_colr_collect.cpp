@@ -28,6 +28,7 @@ using result = ovg_colr_result;
 using matrix = glm::dmat3;
 constexpr uint32_t red = 0xff0000ff, blue = 0xffff0000;
 constexpr uint32_t black = 0xff000000, mid_srgb = 0xffc04080, half_white = 0x80ffffff;
+constexpr uint32_t white = 0xffffffff, transparent_blue = 0x00ff0000;
 
 uint32_t rgba(hb_color_t c)
 {
@@ -37,7 +38,11 @@ uint32_t rgba(hb_color_t c)
 
 bool exact_blob(hb_face_t* face, std::span<const unsigned char> expected)
 {
-    if (expected.empty() || hb_face_get_index(face) != 0 || hb_face_get_upem(face) != upem) return false;
+    // The fixture contract is standalone TrueType, even for test authorization.
+    // OpenType CFF/CFF2 uses "OTTO" instead of the TrueType sfntVersion below.
+    constexpr unsigned char truetype[] = {0, 1, 0, 0};
+    if (expected.size() < sizeof(truetype) || std::memcmp(expected.data(), truetype, sizeof(truetype)) != 0 ||
+        hb_face_get_index(face) != 0 || hb_face_get_upem(face) != upem) return false;
     const std::unique_ptr<hb_blob_t, decltype(&hb_blob_destroy)> blob(hb_face_reference_blob(face), hb_blob_destroy);
     unsigned size = 0;
     const char* bytes = hb_blob_get_data(blob.get(), &size);
@@ -269,18 +274,29 @@ bool matches(const collector& c, profile expected)
     const auto& ls = c.graph.layers;
     if (expected == profile::layers)
         return !c.had_root && ls.size() == 2 && solid(ls[0], 5, red) && solid(ls[1], 6, blue);
-    if (!c.had_root || c.root != glm::dvec4(0,-100,1000,800) || c.root_matrix != matrix(1) || ls.empty() || !solid(ls[0], 5, red))
+    if (!c.had_root || c.root != glm::dvec4(0,-100,1000,800) || c.root_matrix != matrix(1) || ls.empty())
         return false;
     if (expected == profile::wide)
-        return ls.size() == 2561 && std::all_of(ls.begin()+1, ls.end(), [&](const layer& a) { return solid(a, 7, blue); });
-    if (expected != profile::gradient || ls.size() != 2) return false;
-    const auto& a = ls[1];
+        return ls.size() == 2561 && solid(ls.front(), 5, red) &&
+            std::all_of(ls.begin()+1, ls.end(), [&](const layer& a) { return solid(a, 7, blue); });
+    const auto& a = ls.back();
     const matrix shift(1,0,0, 0,1,0, 44,66,1);
-    return a.gid == 7 && a.outline == shift && a.paint == shift && a.stop_count == 3 &&
-        a.anchors == std::array<glm::dvec2, 3>{{{200,200},{800,200},{500,500}}} &&
-        a.stops[0].offset == 0 && rgba(a.stops[0].color) == black &&
-        a.stops[1].offset == .5f && rgba(a.stops[1].color) == mid_srgb &&
-        a.stops[2].offset == 1 && rgba(a.stops[2].color) == half_white;
+    if (a.gid != 7 || a.outline != shift || a.paint != shift ||
+        a.anchors != std::array<glm::dvec2, 3>{{{200,200},{800,200},{500,500}}}) return false;
+    const auto stop = [&a](unsigned i, float offset, uint32_t color) {
+        return a.stops[i].offset == offset && rgba(a.stops[i].color) == color;
+    };
+    if (expected == profile::gradient)
+        return ls.size() == 2 && solid(ls.front(), 5, red) && a.stop_count == 3 &&
+            stop(0, 0, black) && stop(1, .5f, mid_srgb) && stop(2, 1, half_white);
+
+    if (ls.size() != 1 || a.stop_count != 2) return false;
+    switch (expected) {
+    case profile::pixel_opaque: return stop(0, 0, black) && stop(1, 1, white);
+    case profile::pixel_alpha: return stop(0, 0, black) && stop(1, 1, half_white);
+    case profile::pixel_transparent: return stop(0, 0, red) && stop(1, 1, transparent_blue);
+    default: return false;
+    }
 }
 } // namespace
 
@@ -291,8 +307,20 @@ profile approve(hb_font_t* font, uint32_t gid, const ovg_colr_test_options* test
     hb_font_get_var_coords_normalized(font, &coords);
     if (coords) return profile::none;
     const auto face = hb_font_get_face(font);
-    if (test && gid == test->gid && exact_blob(face, test->exact_font))
-        return test->expect_wide ? profile::wide : (gid == 3 ? profile::layers : profile::gradient);
+    // The exact-font override is for GID 4 test graphs only. GID 3 is
+    // vector-eligible only on the stock blob, not on the mixed-route fixture.
+    if (gid == 4 && test && gid == test->gid && exact_blob(face, test->exact_font)) {
+        using pixel = ovg_colr_pixel_fixture;
+        if (test->pixel_fixture == pixel::none)
+            return test->expect_wide ? profile::wide : profile::gradient;
+        if (test->expect_wide) return profile::none;
+        switch (test->pixel_fixture) {
+        case pixel::opaque: return profile::pixel_opaque;
+        case pixel::alpha: return profile::pixel_alpha;
+        case pixel::transparent: return profile::pixel_transparent;
+        default: return profile::none;
+        }
+    }
     if (!exact_blob(face, fixture_bytes)) return profile::none;
     return gid == 3 ? profile::layers : profile::gradient;
 }

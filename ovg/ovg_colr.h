@@ -9,6 +9,7 @@
 enum class ovg_colr_result {
     none, published, unsupported, stops, limit, clip, gradient, signature, outline, tessellation, reservation
 };
+enum class ovg_colr_pixel_fixture { none, opaque, alpha, transparent };
 struct ovg_colr_test_options {
     std::span<const unsigned char> exact_font;
     uint32_t gid = 0;
@@ -21,6 +22,7 @@ struct ovg_colr_test_options {
     bool fail_atlas_upload = false;
     ovg_colr_result* result = nullptr;
     unsigned* collected_layers = nullptr;
+    ovg_colr_pixel_fixture pixel_fixture = ovg_colr_pixel_fixture::none;
 };
 
 // The backend supplies a pinned FBO and consumes commands synchronously.
