@@ -418,7 +418,6 @@ struct raster_image_t {
 };
 void hb_res_init(vg_font* hp, hb_font_t* font);
 void free_hb_res(vg_font* hp);
-bool gfont_copy_image(ovg_image_data* dst, int rx, int ry, uint32_t color, raster_image_t* img_src, const glm::ivec4& ow, bool origin, bool type, SubpixelLayout pixelLayout);
 namespace ovg {
 	uint64_t align_up(uint64_t val, uint64_t alignment)
 	{
@@ -1347,10 +1346,10 @@ glyph_atlas_entry* font_cache_cx::get_cache_lookup_glyph(hb_font_t* font, uint32
 		// A tightly bounded mask needs an empty texel on all sides when sampled.
 		const int gutter = exact_bounds ? 1 : 0;
 		const int stored_h = std::max(rc.w, (int)img_ds.height);
-		ovg_image_data* img_data = image_cache.push_cache_size({ow + 2 * gutter, stored_h + 2 * gutter}, &pos);
+		bool colored = false;
+		ovg_image_data* img_data = image_cache.cache_glyph({ow + 2 * gutter, stored_h + 2 * gutter},
+			pos, gutter, img_ds, rc, fsc.x > 1, colored);
 		if (!img_data) return ret;
-		pos += glm::ivec2(gutter);
-		const bool colored = gfont_copy_image(img_data, pos.x, pos.y, -1, &img_ds, rc, false, fsc.x > 1, SubpixelLayout::RGB);
 
 		if (ret->colr && !colored) return ret;
 
@@ -1938,7 +1937,8 @@ static void rgba_blit(
 	const uint8_t* src_data,
 	int src_stride,        // 字节
 	int src_bpp,           // 每像素字节数
-	bool flip_y
+	bool flip_y,
+	ovg::atlas_page_changes* changes = nullptr
 )
 {
 	if (!dst || !src_data || src_w <= 0 || src_h <= 0 || src_stride < src_w * src_bpp)
@@ -1960,6 +1960,7 @@ static void rgba_blit(
 	const bool row_copy = Writer::row_copy && !flip_y && s_x == 0;
 	const size_t row_bytes = (size_t)copy_w * src_bpp;
 
+	bool wrote = row_copy;
 	for (int iy = 0; iy < copy_h; ++iy) {
 		int src_row_y = flip_y ? (src_h - 1 - (s_y + iy)) : (s_y + iy);
 		const uint8_t* src_row = src_data + src_row_y * src_stride + s_x * src_bpp;
@@ -1973,8 +1974,14 @@ static void rgba_blit(
 			uint32_t pixel;
 			if (Writer::put(src_row + ix * src_bpp, pixel)) {
 				dst_row[ix] = pixel;
+				wrote = true;
 			}
 		}
+	}
+	if (!wrote) return; // A8 writers skip zero coverage; BGRA writes even alpha=0.
+	if (changes) {
+		dst->valid = true;
+		changes->record({d_x, d_y, copy_w, copy_h});
 	}
 	ovg::scoped_atlas_writes::notify(dst, d_x, d_y, copy_w, copy_h);
 }
@@ -2217,34 +2224,16 @@ void subpixel_lcd(ovg_image_data* dst, int px, int py, raster_image_t* img_src, 
 	a8_to_lcd(filtered, ext.height, (uint8_t*)(dst->data + px + py * dst->width), size.x, dst->stride, pixelLayout, c);
 }
 
-bool gfont_copy_image(ovg_image_data* dst, int rx, int ry, uint32_t color, raster_image_t* img_src, const glm::ivec4& orc, bool origin, bool type, SubpixelLayout pixelLayout)
+static void copy_font_bitmap(ovg_image_data* dst, int x, int y, const raster_image_t& src,
+	bool flip, ovg::atlas_page_changes& changes)
 {
-	auto img = img_src;
-	bool has_color = false;
-	dst->multiply = 1;
-	bool fy = false;
-	auto& ext = *img_src;
-	if (origin)
-	{
-		rx += orc.x;
-		ry += orc.y;
-	}
-	if (img_src->fmt == HB_RASTER_FORMAT_A8)
-	{
-		if (type)
-			subpixel_lcd(dst, rx, ry, img, { orc.z,orc.w }, pixelLayout, fy);
-		else
-			rgba_copy2gray_mul(dst, rx, ry, ext.width, ext.height, img_src->data, ext.stride, fy);
-	}
-	else if (img_src->fmt == HB_RASTER_FORMAT_BGRA32)
-	{
-		has_color = true;
+	if (src.fmt == HB_RASTER_FORMAT_BGRA32) {
+		const int stride = src.stride ? src.stride : src.width * 4;
 		if (dst->format == 1)
-			rgba_copy_bgra(dst, rx, ry, ext.width, ext.height, (uint32_t*)img_src->data, ext.stride, fy);
+			rgba_blit<write_bgra_raw>(dst, x, y, 0, 0, src.width, src.height, src.data, stride, 4, flip, &changes);
 		else
-			rgba_copy_bgra2rgba(dst, rx, ry, ext.width, ext.height, (uint32_t*)img_src->data, ext.stride, fy);
+			rgba_blit<write_bgra_to_rgba>(dst, x, y, 0, 0, src.width, src.height, src.data, stride, 4, flip, &changes);
 	}
-	return has_color;
 }
 // todo packer
 
@@ -2367,14 +2356,14 @@ class stb_packer :public packer_base
 public:
 	stbrp_context _ctx = {};
 	ovg_image_data img = {};
-	uint64_t revision = 0; // Monotonic for this page's lifetime.
+	ovg::atlas_page_changes changes;
 	std::vector<uint32_t> ptr;
 	std::vector<stbrp_node> _rpns;
 	std::vector<stbrp_rect> _scratch;   // 复用缓冲，避免每次 push_rect 堆分配
 public:
 	stb_packer() {}
 	~stb_packer() {}
-	void mark_dirty() { img.valid = true; ++revision; }
+	void mark_dirty() { img.valid = true; changes.invalidate(); }
 	ovg_image_data* get() {
 		return &img;
 	}
@@ -2423,7 +2412,6 @@ public:
 			r->x = rct[i].x; r->y = rct[i].y;
 			t += stride;
 		}
-		mark_dirty();
 		return ret;
 	}
 	bool push_rect(const glm::ivec2& rc, glm::ivec2* pos)
@@ -2436,7 +2424,6 @@ public:
 		{
 			*pos = { rct->x,rct->y };
 		}
-		mark_dirty();
 		return ret;
 	}
 public:
@@ -2479,10 +2466,11 @@ void image_cache_cx::resize(int w, int h)
 
 glm::ivec2 image_cache_cx::fill_color(int w, int h, uint32_t color)
 {
+	if (w <= 0 || h <= 0 || w > width || h > height) return {};
 	glm::ivec2 pos = {};
 	auto pt = get_last_packer(false);
-	if (!pt || w < 1 || h < 1)return pos;
-	auto ret = pt->push_rect({ w, h }, &pos);
+	if (!pt) return pos;
+	if (!pt->push_rect({ w, h }, &pos)) return {};
 	auto ptr = pt->get();
 	auto px = ((uint32_t*)ptr->data) + pos.x;
 	px += pos.y * width;
@@ -2494,72 +2482,96 @@ glm::ivec2 image_cache_cx::fill_color(int w, int h, uint32_t color)
 		}
 		px += width;
 	}
+	ptr->valid = true;
+	pt->changes.record({pos.x, pos.y, w, h});
 	return pos;
 }
 
-ovg_image_data* image_cache_cx::push_cache_size(const glm::ivec2& ss, glm::ivec2* pos, int linegap)
+stb_packer* image_cache_cx::reserve_cache_size(const glm::ivec2& ss, glm::ivec2* pos, int linegap)
 {
-	int width = ovg::align_up(ss.x + linegap, 10), height = ovg::align_up(ss.y + linegap, 2);
-	glm::ivec4 rc4 = { 0, 0, ss.x,ss.y };
+	if (ss.x <= 0 || ss.y <= 0 || linegap < 0) return nullptr;
+	const auto w = ovg::align_up(uint64_t(ss.x) + linegap, 10);
+	const auto h = ovg::align_up(uint64_t(ss.y) + linegap, 2);
+	if (w > uint64_t(width) || h > uint64_t(height)) return nullptr;
+	const glm::ivec2 packed{int(w), int(h)};
 	auto pt = get_last_packer(false);
 	if (!pt)return 0;
-	auto ret = pt->push_rect({ width, height }, pos);
+	auto ret = pt->push_rect(packed, pos);
 	if (!ret)
 	{
 		pt = get_last_packer(true);
-		ret = pt->push_rect({ width, height }, pos);
+		ret = pt->push_rect(packed, pos);
 	}
 	if (!ret)
 	{
 		return 0;
 	}
-	return pt->get();
+	return pt;
+}
+
+ovg_image_data* image_cache_cx::push_cache_size(const glm::ivec2& ss, glm::ivec2* pos, int linegap)
+{
+	auto* pt = reserve_cache_size(ss, pos, linegap);
+	if (!pt) return nullptr;
+	auto* page = pt->get();
+	page->valid = true;
+	pt->changes.expose_writable_alias();
+	return page;
+}
+
+ovg_image_data* image_cache_cx::cache_glyph(const glm::ivec2& size, glm::ivec2& pos, int gutter,
+	raster_image_t& src, const glm::ivec4& metrics, bool lcd, bool& colored)
+{
+	auto* pt = reserve_cache_size(size, &pos, 0);
+	if (!pt) return nullptr;
+	auto* dst = pt->get();
+	dst->multiply = true;
+	pos += glm::ivec2(gutter);
+	colored = src.fmt == HB_RASTER_FORMAT_BGRA32;
+	if (src.fmt == HB_RASTER_FORMAT_A8) {
+		if (lcd) {
+			subpixel_lcd(dst, pos.x, pos.y, &src, {metrics.z, metrics.w}, SubpixelLayout::RGB, false);
+			pt->mark_dirty(); // The LCD writer does not publish a clipped rectangle.
+		} else {
+			const int stride = src.stride ? src.stride : src.width;
+			rgba_blit<write_gray_mul>(dst, pos.x, pos.y, 0, 0, src.width, src.height, src.data, stride,
+				1, false, &pt->changes);
+		}
+	} else if (colored) {
+		copy_font_bitmap(dst, pos.x, pos.y, src, false, pt->changes);
+	}
+	return dst;
 }
 
 ovg_image_data* image_cache_cx::push_cache_bitmap(hb_raster_image_t* img, glm::ivec2* pos, int linegap)
 {
-	hb_raster_extents_t ext = {};
+	if (!img || linegap < 0) return nullptr;
+	hb_raster_extents_t ext{};
 	hb_raster_image_get_extents(img, &ext);
-	int width = ovg::align_up(ext.width + linegap, 2), height = ovg::align_up(ext.height + linegap, 2);
-	glm::ivec4 rc4 = { 0, 0, ext.width, ext.height };
+	if (!ext.width || !ext.height) return nullptr;
+	const auto w = ovg::align_up(uint64_t(ext.width) + linegap, 2);
+	const auto h = ovg::align_up(uint64_t(ext.height) + linegap, 2);
+	if (w > uint64_t(width) || h > uint64_t(height)) return nullptr;
+	const raster_image_t src{ext.x_origin, ext.y_origin, ext.width, ext.height, ext.stride,
+		hb_raster_image_get_format(img), (uint8_t*)hb_raster_image_get_buffer(img), nullptr};
+	const glm::ivec2 packed{int(w), int(h)};
 	auto pt = get_last_packer(false);
 	if (!pt)return 0;
-	auto ret = pt->push_rect({ width, height }, pos);
-	if (!ret)
-	{
+	glm::ivec2 location{};
+	if (!pt->push_rect(packed, &location)) {
 		pt = get_last_packer(true);
-		ret = pt->push_rect({ width, height }, pos);
+		if (!pt->push_rect(packed, &location)) return nullptr;
 	}
-	if (ret)
-	{
-		rc4.x = pos->x;
-		rc4.y = pos->y;
-
-		auto dst = pt->get();
-
-		hb_raster_format_t fmt = hb_raster_image_get_format(img);
-		int rx = pos->x; int ry = pos->y;
-		bool origin = false;
-		if (origin)
-		{
-			rx += ext.x_origin;
-			ry += -(ext.height + ext.y_origin);
-		}
-		auto imgd = hb_raster_image_get_buffer(img);
-		if (fmt == HB_RASTER_FORMAT_A8)
-		{
-			rgba_copy2gray(dst, rx, ry, ext.width, ext.height, -1, imgd, ext.stride, true);
-		}
-		else if (fmt == HB_RASTER_FORMAT_BGRA32)
-		{
-			if (dst->format == 1)
-				rgba_copy_bgra(dst, rx, ry, ext.width, ext.height, (uint32_t*)imgd, ext.stride, true);
-			else
-				rgba_copy_bgra2rgba(dst, rx, ry, ext.width, ext.height, (uint32_t*)imgd, ext.stride, true);
-		}
-
+	if (pos) *pos = location;
+	auto* dst = pt->get();
+	if (src.fmt == HB_RASTER_FORMAT_A8) {
+		const int stride = src.stride ? src.stride : src.width;
+		rgba_blit<write_gray_to_color>(dst, location.x, location.y, 0, 0, src.width, src.height, src.data, stride,
+			1, true, &pt->changes);
+	} else {
+		copy_font_bitmap(dst, location.x, location.y, src, true, pt->changes);
 	}
-	return pt->get();
+	return dst;
 }
 
 
@@ -2571,19 +2583,31 @@ void image_cache_cx::clear()
 
 std::shared_ptr<ovg_image_data> image_cache_cx::retain(vg_image_t* image, std::shared_ptr<const uint64_t>* revision) const
 {
-	for (const auto& page : _packer) {
-		if (page->get() != image) continue;
-		if (revision) *revision = {page, &page->revision};
-		return {page, page->get()};
-	}
-	return {};
+	auto ref = ovg::retain_atlas_page(*this, image);
+	if (revision && ref.changes) *revision = {ref.image, &ref.changes->revision()};
+	return std::move(ref.image);
 }
 
 std::shared_ptr<ovg_image_data> retain_glyph_atlas(const glyph_atlas_entry& entry, std::shared_ptr<const uint64_t>* revision)
 {
+	auto ref = ovg::retain_glyph_atlas_page(entry);
+	if (revision && ref.changes) *revision = {ref.image, &ref.changes->revision()};
+	return std::move(ref.image);
+}
+
+ovg::atlas_page_ref ovg::retain_atlas_page(const image_cache_cx& cache, vg_image_t* image)
+{
+	for (const auto& page : cache._packer) {
+		if (page->get() == image) return {{page, page->get()}, &page->changes};
+	}
+	return {};
+}
+
+ovg::atlas_page_ref ovg::retain_glyph_atlas_page(const glyph_atlas_entry& entry)
+{
 	if (!entry.font || !entry.atlas_img) return {};
 	const auto* cache = static_cast<const font_cache_cx*>(hb_font_get_user_data(entry.font, &g_font_cache_key));
-	return cache ? cache->image_cache.retain(entry.atlas_img, revision) : nullptr;
+	return cache ? retain_atlas_page(cache->image_cache, entry.atlas_img) : atlas_page_ref{};
 }
 
 bool ovg_is_gray_atlas_glyph(const glyph_draw_cmd& cmd)

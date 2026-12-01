@@ -66,6 +66,7 @@ packer_base* new_packer(int width, int height);
 void free_packer(packer_base* p);
 
 class stb_packer;
+struct raster_image_t;
 #ifndef OVG_H
 struct ovg_image_data :public vg_image_t {
 	int format;			// 0 rgba, 1 bgra
@@ -78,6 +79,8 @@ class image_cache_cx
 {
 public:
 	std::vector<std::shared_ptr<stb_packer>> _packer;
+	// Read-only views for rendering. Unsignalled writes through page aliases
+	// (including retain and glyph entries) are not part of scoped atlas updates.
 	std::vector<ovg_image_data*> _data;
 	int width = 1024;					// 纹理宽高
 	int height = 1024;
@@ -88,7 +91,8 @@ public:
 	void resize(int w, int h);
 	// 装箱矩形并填充颜色
 	glm::ivec2 fill_color(int w, int h, uint32_t color);
-	// 装箱一个矩形，返回坐标/图像
+	// Reserve a rectangle and return a writable page; that page is ineligible
+	// for incremental scoped uploads for the remainder of its lifetime.
 	ovg_image_data* push_cache_size(const glm::ivec2& ss, glm::ivec2* pos, int linegap = 0);
 	// 复制像素到装箱，从pos返回坐标
 	ovg_image_data* push_cache_bitmap(hb_raster_image_t* img, glm::ivec2* pos, int linegap = 0);
@@ -97,7 +101,11 @@ public:
 	// Retain the owning packer through a private render scope.
 	std::shared_ptr<ovg_image_data> retain(vg_image_t*, std::shared_ptr<const uint64_t>* revision = nullptr) const;
 private:
+	friend class font_cache_cx;
 	stb_packer* get_last_packer(bool isnew);
+	stb_packer* reserve_cache_size(const glm::ivec2& ss, glm::ivec2* pos, int linegap);
+	ovg_image_data* cache_glyph(const glm::ivec2& size, glm::ivec2& pos, int gutter,
+		raster_image_t& src, const glm::ivec4& metrics, bool lcd, bool& colored);
 
 };
 struct glyph_atlas_entry {

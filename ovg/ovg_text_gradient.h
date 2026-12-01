@@ -80,9 +80,11 @@ bool ovg_encode_text_gradient_frame_measured(rvg_t*, vg_fbo_t*, bool eligible,
 // Private upload descriptors carry a full atlas page plus its stable lifetime
 // and content revision. A renderer must not key this cache by legacy image id.
 inline constexpr uint32_t ovg_scoped_atlas_tag = UINT32_MAX - 1;
+namespace ovg { class atlas_page_changes; }
 struct ovg_scoped_atlas {
     std::weak_ptr<ovg_image_data> owner;
     uint64_t revision;
+    const ovg::atlas_page_changes* changes; // Borrowed only during the synchronous consumer callback.
 };
 bool ovg_get_scoped_atlas(rvg_t*, vg_image_t*, ovg_scoped_atlas&);
 

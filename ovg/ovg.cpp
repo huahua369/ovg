@@ -54,6 +54,7 @@
 #include <vector>
 #include <stack>
 #include "ovg_text_gradient.h"
+#include "ovg_atlas_writes.h"
 #if (__has_include(<tesselator.h>))
 #include <tesselator.h>
 #define VG_FILL_NZ_GLUTESS2
@@ -2192,11 +2193,7 @@ struct rvg_cx :public rvg_t {
 	vg_map<vg_image_t*, vg_image_desc_t> _images;
 	vg_vector<vg_image_desc_t*> _images_up;
 	std::unordered_map<vg_image_t*, std::shared_ptr<ovg_color_tile>> color_tiles;
-	struct retained_atlas {
-		std::shared_ptr<ovg_image_data> image;
-		std::shared_ptr<const uint64_t> revision;
-	};
-	std::unordered_map<vg_image_t*, retained_atlas> colr_atlases;
+	std::unordered_map<vg_image_t*, ovg::atlas_page_ref> colr_atlases;
 
 	// 23d
 	geom_primitive gps;
@@ -4771,8 +4768,8 @@ bool ovg_get_scoped_atlas(rvg_t* rvg, vg_image_t* image, ovg_scoped_atlas& out)
 	auto* dc = static_cast<rvg_cx*>(rvg);
 	if (!dc || !dc->text_gradient_frame) return false;
 	const auto it = dc->colr_atlases.find(image);
-	if (it == dc->colr_atlases.end() || !it->second.revision) return false;
-	out = {it->second.image, *it->second.revision};
+	if (it == dc->colr_atlases.end() || !it->second.changes) return false;
+	out = {it->second.image, it->second.changes->revision(), it->second.changes};
 	return true;
 }
 
@@ -7316,8 +7313,7 @@ void get_sys_family(font_cache_cx* p) {
 static bool retain_text_atlas(rvg_cx& dc, const glyph_atlas_entry& entry)
 {
 	if (dc.colr_atlases.contains(entry.atlas_img)) return true;
-	rvg_cx::retained_atlas atlas;
-	atlas.image = retain_glyph_atlas(entry, dc.text_gradient_frame ? &atlas.revision : nullptr);
+	auto atlas = ovg::retain_glyph_atlas_page(entry);
 	if (!atlas.image) return false;
 	dc.colr_atlases.emplace(entry.atlas_img, std::move(atlas));
 	return true;
