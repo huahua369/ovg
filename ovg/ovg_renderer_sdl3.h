@@ -47,6 +47,7 @@ struct pipelinestate_p {
 bool vg_sdl3_init(ovg_sdl3_ctx* g, int width, int height, bool is_vulkan);
 // Destroy all FBOs and contexts before freeing the OVG device, then destroy
 // the underlying SDL_GPUDevice. The device's fallback texture is shared by its contexts.
+// If fallback texture allocation fails, returns nullptr without taking ownership of gpuDevice.
 ovg_device_t* new_sdl3gpu_device(SDL_GPUDevice* gpuDevice);
 void          free_sdl3gpu_device(ovg_device_t* dev);
 // 渲染上下文创建与销毁

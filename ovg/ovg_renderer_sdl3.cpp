@@ -881,8 +881,6 @@ static sdl3gpu_texture* new_texture(sdl3gpu_texture* tex, ovg_device_t* dev, SDL
 	tex->usage = info.usage;
 	tex->device = dev->gpuDevice;
 	tex->texture = SDL_CreateGPUTexture(dev->gpuDevice, &info);
-	if (!tex->texture)
-		SDL_LogError(SDL_LOG_CATEGORY_GPU, "Failed to create texture: %s", SDL_GetError());
 
 	return tex;
 }
@@ -946,6 +944,8 @@ sdl3gpu_texture* new_texture(ovg_device_t* dev, SDL_GPUTextureFormat  format, in
 	if (p)
 	{
 		new_texture(p, dev, format, width, height, extraUsage);
+		if (!p->texture)
+			SDL_LogError(SDL_LOG_CATEGORY_GPU, "Failed to create texture: %s", SDL_GetError());
 	}
 	return p;
 }
@@ -1784,16 +1784,19 @@ ovg_device_t* new_sdl3gpu_device(SDL_GPUDevice* gpuDevice) {
 
 	ovg_device_t* dev = new ovg_device_t();
 	dev->gpuDevice = gpuDevice;
-	dev->retired_color_tiles = ovg_sdl3_color_tiles::retirement::attach(gpuDevice);
 
-	dev->supportedFormats = detect_supported_shader_format(gpuDevice);
-
-	init_shader_modules(dev);
-
-	// 创建默认空纹理
-	dev->emptyTexture = new_texture(dev, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 16, 16,
+	// Leave error reporting to the caller: an SDL log callback can overwrite SDL_GetError().
+	dev->emptyTexture = new_texture(new sdl3gpu_texture(), dev, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 16, 16,
 		SDL_GPU_TEXTUREUSAGE_SAMPLER |
 		SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+	if (!dev->emptyTexture->texture) {
+		free_sdl3gpu_device(dev);
+		return nullptr;
+	}
+
+	dev->retired_color_tiles = ovg_sdl3_color_tiles::retirement::attach(gpuDevice);
+	dev->supportedFormats = detect_supported_shader_format(gpuDevice);
+	init_shader_modules(dev);
 	create_sampler(dev->emptyTexture,
 		SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
 		SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,

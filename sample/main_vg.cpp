@@ -733,7 +733,18 @@ int main()
 		return 1;
 	}
 	auto dev = new_sdl3gpu_device(wg->device);
-	assert(dev);
+	if (!dev) {
+		SDL_Log("OVG device init failed: %s", SDL_GetError());
+		SDL_ReleaseWindowFromGPUDevice(wg->device, wg->window);
+		SDL_DestroyWindow(wg->window);
+		SDL_DestroyGPUDevice(wg->device);
+		delete_font_family(familys);
+		free_font_cache(font_ctx);
+		cb->destroy_rvg(vg);
+		free_ctx_cb(cb);
+		SDL_Quit();
+		return 1;
+	}
 	auto format = SDL_GetGPUSwapchainTextureFormat(wg->device, wg->window);
 	ovg_ctx_t* ctx = new_ovgctx_sdl3(dev, format ? format : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, SDL_GPU_SAMPLECOUNT_4);
 	assert(ctx);
