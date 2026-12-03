@@ -98,6 +98,8 @@ class ovg_sdl3_color_tiles {
 	}
 
 public:
+	enum class collection { not_needed, failed, idle };
+
 	class retirement {
 		std::mutex mutex;
 		// Multiple contexts may have uploaded the same immutable tile.
@@ -138,11 +140,17 @@ public:
 			pending.merge(from); // Transfers map nodes without allocating.
 		}
 
-		bool wait(SDL_GPUDevice* device, bool force) {
+		collection wait(SDL_GPUDevice* device, bool force) {
 			const std::lock_guard lock(mutex);
-			if ((!force && pending.empty()) || !SDL_WaitForGPUIdle(device)) return false;
+			if (!force && pending.empty()) return collection::not_needed;
+			if (!SDL_WaitForGPUIdle(device)) return collection::failed;
 			reclaim(device);
-			return true;
+			return collection::idle;
+		}
+
+		void reclaim_idle(SDL_GPUDevice* device) {
+			const std::lock_guard lock(mutex);
+			reclaim(device);
 		}
 
 		void detach(SDL_GPUDevice* device, bool attempt_idle = true) {
@@ -152,19 +160,26 @@ public:
 		}
 	};
 
-	void collect(SDL_GPUDevice* device, retirement* retired, bool force_wait = false) {
+	collection collect_result(SDL_GPUDevice* device, retirement* retired, bool force_wait = false) {
 		const bool needs_idle = force_wait || std::any_of(slots.begin(), slots.end(),
 			[](const auto& item) {
 				return (item.first.expired() || item.second.failed) && item.second.binding.texture;
 			});
-		const bool idle = retired ? retired->wait(device, needs_idle) : needs_idle && SDL_WaitForGPUIdle(device);
+		const auto result = retired ? retired->wait(device, needs_idle) : !needs_idle
+			? collection::not_needed : SDL_WaitForGPUIdle(device) ? collection::idle : collection::failed;
+		if (result == collection::failed) return result;
 		for (auto it = slots.begin(); it != slots.end();) {
 			auto& item = it->second;
 			const bool expired = it->first.expired();
-			if (idle && (expired || item.failed)) item.release(device);
+			if (result == collection::idle && (expired || item.failed)) item.release(device);
 			if (expired && !item.binding.texture) it = slots.erase(it);
 			else ++it;
 		}
+		return result;
+	}
+
+	bool collect(SDL_GPUDevice* device, retirement* retired, bool force_wait = false) {
+		return collect_result(device, retired, force_wait) == collection::idle;
 	}
 
 	void prepare(SDL_GPUDevice* device, SDL_GPUCommandBuffer* cmd, retirement* retired,
@@ -236,8 +251,9 @@ public:
 		bindings.clear();
 	}
 
-	void close(SDL_GPUDevice* device, retirement* retired, bool attempt_idle = true) {
-		const bool idle = attempt_idle && (retired ? retired->wait(device, true) : SDL_WaitForGPUIdle(device));
+	void close(SDL_GPUDevice* device, retirement* retired, bool attempt_idle = true, bool idle_confirmed = false) {
+		const bool idle = idle_confirmed || (attempt_idle && (retired
+			? retired->wait(device, true) == collection::idle : SDL_WaitForGPUIdle(device)));
 		if (idle) {
 			for (auto& entry : slots) entry.second.release(device);
 		} else if (retired) {
