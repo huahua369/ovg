@@ -44,7 +44,7 @@ class ovg_sdl3_color_tiles {
 	slot* encoded = nullptr;
 
 	static bool upload(SDL_GPUDevice* device, SDL_GPUCommandBuffer* cmd, slot& out,
-		const ovg_color_tile& tile, int width, int height) {
+		const ovg_color_tile& tile, int width, int height, bool& texture_created) {
 		SDL_GPUTextureCreateInfo texture{};
 		texture.type = SDL_GPU_TEXTURETYPE_2D;
 		texture.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
@@ -54,6 +54,7 @@ class ovg_sdl3_color_tiles {
 		texture.layer_count_or_depth = texture.num_levels = 1;
 		texture.sample_count = SDL_GPU_SAMPLECOUNT_1;
 		out.binding.texture = SDL_CreateGPUTexture(device, &texture);
+		texture_created = out.binding.texture != nullptr;
 		if (!out.binding.texture) return false;
 		SDL_GPUSamplerCreateInfo sampler{};
 		sampler.min_filter = sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
@@ -182,36 +183,40 @@ public:
 		return collect_result(device, retired, force_wait) == collection::idle;
 	}
 
-	void prepare(SDL_GPUDevice* device, SDL_GPUCommandBuffer* cmd, retirement* retired,
+	// False specifically means SDL failed to return a texture handle. A
+	// managed Vulkan owner must not treat that implicit-submit path as an
+	// ordinary glyph miss; bind() still retains the legacy placeholder contract.
+	bool prepare(SDL_GPUDevice* device, SDL_GPUCommandBuffer* cmd, retirement* retired,
 		const std::shared_ptr<ovg_color_tile>& tile) {
 		auto [it, inserted] = slots.try_emplace(tile);
 		auto& item = it->second;
 		bindings[tile.get()] = &item;
 		auto& budget = *tile->budget;
 		if (!inserted) {
-			if (!item.retry_at_bytes) return; // Immutable upload or memoized upload failure.
+			if (!item.retry_at_bytes) return true; // Immutable upload or memoized upload failure.
 			const auto used = budget.gpu_bytes.load();
-			if (used > budget.gpu_limit || item.retry_at_bytes > budget.gpu_limit - used) return;
+			if (used > budget.gpu_limit || item.retry_at_bytes > budget.gpu_limit - used) return true;
 		}
 		if (!retired) { // No safe accounting lifetime: do not create a native texture.
 			item.failed = true;
 			++budget.upload_failures;
-			return;
+			return true;
 		}
 		int width = tile->width, height = tile->height;
 		const int minimum = std::min(tile->raster_size, 64);
 		const int min_w = std::max(1, width * minimum / tile->raster_size);
 		const int min_h = std::max(1, height * minimum / tile->raster_size);
+		bool texture_created = false;
 		for (;;) {
 			const size_t bytes = size_t(width) * height * 4;
 			if (budget.reserve(budget.gpu_bytes, budget.gpu_limit, bytes)) {
 				item.retry_at_bytes = 0;
 				item.budget = tile->budget;
 				item.bytes = bytes;
-				if (upload(device, cmd, item, *tile, width, height)) {
+				if (upload(device, cmd, item, *tile, width, height, texture_created)) {
 					item.next_encoded = encoded;
 					encoded = &item;
-					return;
+					return true;
 				}
 				item.release(device); // No copy reached the command buffer.
 				break;
@@ -219,7 +224,7 @@ public:
 			if (width == min_w && height == min_h) {
 				if (!item.retry_at_bytes) ++budget.gpu_budget_misses;
 				item.retry_at_bytes = bytes;
-				return;
+				return true;
 			}
 			// Reuse the bounded CPU raster at lower texture density. UVs, box
 			// and pen advance stay the same, including when the cache is shared.
@@ -228,6 +233,7 @@ public:
 		}
 		item.failed = true;
 		++budget.upload_failures;
+		return texture_created;
 	}
 
 	bool bind(const vg_image_t* image, SDL_GPUTextureSamplerBinding& binding) const {
