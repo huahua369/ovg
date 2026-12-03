@@ -3722,6 +3722,12 @@ bool vg_sdl3_init(ovg_sdl3_ctx* g, int width, int height, bool is_vulkan) {
 	SDL_Init(SDL_INIT_VIDEO);
 
 	SDL_PropertiesID props = SDL_CreateProperties();
+	bool debugmode = false;
+#ifdef _DEBUG
+	debugmode = true;
+#endif
+	SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debugmode);
+
 #if OVG_HAS_VULKAN_HEADERS
 	if (is_vulkan)
 	{
@@ -3750,15 +3756,14 @@ bool vg_sdl3_init(ovg_sdl3_ctx* g, int width, int height, bool is_vulkan) {
 		vk11Features.variablePointers = VK_FALSE;
 		vk11Features.protectedMemory = VK_FALSE;
 		vk11Features.samplerYcbcrConversion = VK_TRUE;
-		const char* devext[] = { VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
-				VK_KHR_MAINTENANCE_5_EXTENSION_NAME,VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME };
+		const char* devext[] = { VK_KHR_MAINTENANCE_4_EXTENSION_NAME, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME };
 		const char* insext[] = { VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME };
 		// 2. 填充 SDL_GPUVulkanOptions
 		SDL_GPUVulkanOptions vkOpts = {
 			.vulkan_api_version = VK_API_VERSION_1_2,  // 必须 >= 1.2 才能启用 scalarBlockLayout
 			.feature_list = &vk11Features,             // pNext 链头
 			.vulkan_10_physical_device_features = NULL, // 不需要额外 1.0 特性
-			.device_extension_count = 3,
+			.device_extension_count = 2,
 			.device_extension_names = devext,
 			.instance_extension_count = 1,
 			.instance_extension_names = insext,
@@ -3766,17 +3771,14 @@ bool vg_sdl3_init(ovg_sdl3_ctx* g, int width, int height, bool is_vulkan) {
 		SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &vkOpts);
 		SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
 		SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+		// SDL reads the options and feature chain during device creation.
+		g->device = SDL_CreateGPUDeviceWithProperties(props);
 	}
+	else
 #endif // OVG_HAS_VULKAN_HEADERS
-	bool debugmode = false;
-#ifdef _DEBUG
-	debugmode = true;
-#endif // _DEBUG
-
-	// 3. 通过属性创建 GPU 设备
-	SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debugmode);
-
-	SDL_GPUDevice* device = g->device = SDL_CreateGPUDeviceWithProperties(props);
+	{
+		g->device = SDL_CreateGPUDeviceWithProperties(props);
+	}
 	SDL_DestroyProperties(props);
 	if (!g->device) {
 		SDL_Log("GPU device create failed: %s", SDL_GetError());
