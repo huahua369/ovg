@@ -46,7 +46,10 @@ shader规则：
 
 #include <array>
 #include <atomic>
+#include <list>
 #include <map>
+#include <mutex>
+#include <new>
 #include <unordered_map>
 #include <set>
 #include <vector>
@@ -181,6 +184,87 @@ struct blend_params {
 };
 
 // 设备上下文
+using frame_fence_list = std::list<SDL_GPUFence*>;
+
+static bool wait_and_release_frame_fence(SDL_GPUDevice* gpu, SDL_GPUFence* fence)
+{
+	// SDL's Vulkan query does not retire command buffers. Its wait does,
+	// before we can return the fence to the pool and let SDL reset it.
+	if (!SDL_WaitForGPUFences(gpu, true, &fence, 1)) return false;
+	SDL_ReleaseGPUFence(gpu, fence);
+	return true;
+}
+
+static void release_completed_frame_fences(SDL_GPUDevice* gpu, frame_fence_list& fences, bool idle = false)
+{
+	for (auto it = fences.begin(); it != fences.end();) {
+		if (idle) SDL_ReleaseGPUFence(gpu, *it);
+		else if (!SDL_QueryGPUFence(gpu, *it) || !wait_and_release_frame_fence(gpu, *it)) {
+			++it;
+			continue;
+		}
+		it = fences.erase(it);
+	}
+}
+
+class frame_fence_retirement {
+	std::mutex mutex;
+	frame_fence_list pending;
+
+	static void SDLCALL cleanup(void*, void* value)
+	{
+		auto* retirement = static_cast<frame_fence_retirement*>(value);
+		// SDL destroys the native device before cleaning up its properties.
+		if (!retirement->pending.empty())
+			SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL device destroyed with unresolved OVG frame fences");
+		delete retirement;
+	}
+
+public:
+	static frame_fence_retirement* attach(SDL_GPUDevice* gpu)
+	{
+		const auto props = SDL_GetGPUDeviceProperties(gpu);
+		if (!props || !SDL_LockProperties(props)) return nullptr;
+		constexpr auto key = "ovg.gpu.frame_fence_retirement";
+		auto* result = static_cast<frame_fence_retirement*>(SDL_GetPointerProperty(props, key, nullptr));
+		if (!result) {
+			result = new (std::nothrow) frame_fence_retirement;
+			if (!result) SDL_SetError("Could not allocate OVG frame fence retirement");
+			else if (!SDL_SetPointerPropertyWithCleanup(props, key, result, cleanup, nullptr)) result = nullptr;
+		}
+		SDL_UnlockProperties(props);
+		return result;
+	}
+
+	void defer(frame_fence_list& fences)
+	{
+		const std::lock_guard lock(mutex);
+		pending.splice(pending.end(), fences);
+	}
+
+	void poll(SDL_GPUDevice* gpu)
+	{
+		const std::lock_guard lock(mutex);
+		release_completed_frame_fences(gpu, pending);
+	}
+
+	void drain(SDL_GPUDevice* gpu)
+	{
+		const std::lock_guard lock(mutex);
+		if (pending.empty()) return;
+		if (SDL_WaitForGPUIdle(gpu)) {
+			release_completed_frame_fences(gpu, pending, true);
+			return;
+		}
+		// A failed whole-device wait is not proof of completion. Try the
+		// pending fences directly; leave failures with the shared SDL device.
+		for (auto it = pending.begin(); it != pending.end();) {
+			if (wait_and_release_frame_fence(gpu, *it)) it = pending.erase(it);
+			else ++it;
+		}
+	}
+};
+
 struct ovg_device_t {
 	SDL_GPUDevice* gpuDevice = nullptr;
 	std::atomic_bool scoped_atlas_device_failed{false};
@@ -190,6 +274,8 @@ struct ovg_device_t {
 	sdl3gpu_texture* emptyTexture = nullptr;
 	SDL_GPUShaderFormat supportedFormats = SDL_GPU_SHADERFORMAT_INVALID;
 	ovg_sdl3_color_tiles::retirement* retired_color_tiles = nullptr;
+	// Only used when closing a context could not establish GPU idle.
+	frame_fence_retirement* retired_frame_fences = nullptr;
 
 };
 class gpu_buffer_cx
@@ -368,8 +454,10 @@ struct ovg_ctx_t {
 	// ─── 当前绑定的 VG 管道索引（用于自动设 ref）──
 	int currentVgPipeIndex = -1;  // VG_PIPE_OVER=0, VG_PIPE_CLEAR=1, VG_PIPE_SUB=2, VG_PIPE_CLIPPING=3
 
-	// ─── 纹理延迟释放 fence（避免每帧 WaitForGPUIdle 全局卡顿）───
-	SDL_GPUFence* tex_free_fence = nullptr;
+	// Keep every submitted fence until completion: SDL Vulkan can recycle it
+	// immediately after ReleaseGPUFence, even if the work is still in flight.
+	frame_fence_list frame_fences;
+	bool frame_submission_uncertain = false;
 
 	// ─── 顶点/索引绑定缓存（减少每命令重复绑定）───
 	SDL_GPUBuffer* last_vbo = nullptr;
@@ -1794,6 +1882,11 @@ ovg_device_t* new_sdl3gpu_device(SDL_GPUDevice* gpuDevice) {
 		return nullptr;
 	}
 
+	dev->retired_frame_fences = frame_fence_retirement::attach(gpuDevice);
+	if (!dev->retired_frame_fences) {
+		free_sdl3gpu_device(dev);
+		return nullptr;
+	}
 	dev->retired_color_tiles = ovg_sdl3_color_tiles::retirement::attach(gpuDevice);
 	dev->supportedFormats = detect_supported_shader_format(gpuDevice);
 	init_shader_modules(dev);
@@ -1854,7 +1947,7 @@ ovg_device_t* new_sdl3gpu_device(SDL_GPUDevice* gpuDevice) {
 void free_sdl3gpu_device(ovg_device_t* dev) {
 	if (!dev) return;
 	if (dev->retired_color_tiles) dev->retired_color_tiles->detach(dev->gpuDevice);
-
+	if (dev->retired_frame_fences) dev->retired_frame_fences->drain(dev->gpuDevice);
 	if (dev->emptyTexture) {
 		destroy_texture(dev->emptyTexture);
 		dev->emptyTexture = nullptr;
@@ -1910,13 +2003,14 @@ ovg_ctx_t* new_ovgctx_sdl3(ovg_device_t* dev, SDL_GPUTextureFormat colorFormat, 
 
 void free_ovgctx_sdl3(ovg_ctx_t* ctx) {
 	if (!ctx) return;
-	ctx->color_tiles.close(ctx->device->gpuDevice, ctx->device->retired_color_tiles);
+	auto* dev = ctx->device;
+	auto* gpu = dev->gpuDevice;
+	const bool idle = ctx->color_tiles.collect(gpu, dev->retired_color_tiles, true);
+	ctx->color_tiles.close(gpu, dev->retired_color_tiles, false, idle);
+	release_completed_frame_fences(gpu, ctx->frame_fences, idle);
+	dev->retired_frame_fences->poll(gpu);
+	if (!ctx->frame_fences.empty()) dev->retired_frame_fences->defer(ctx->frame_fences);
 	ctx->scoped_atlases.clear(destroy_texture);
-	// 释放 fence 与延迟销毁队列中的纹理
-	if (ctx->tex_free_fence) {
-		SDL_ReleaseGPUFence(ctx->device->gpuDevice, ctx->tex_free_fence);
-		ctx->tex_free_fence = nullptr;
-	}
 	for (; ctx->texq.size();)
 	{
 		auto p = ctx->texq.front();
@@ -2343,12 +2437,19 @@ void ovg_submit_command_buffer(SDL_GPUCommandBuffer* cmdBuf) {
 	SDL_SubmitGPUCommandBuffer(cmdBuf);
 }
 
-void deferred_free_advance(ovg_ctx_t* r);
+static bool deferred_free_advance(ovg_ctx_t* r);
 
 void ovg_wait_idle(ovg_ctx_t* ctx) {
 	if (!ctx || !ctx->device) return;
-	ctx->color_tiles.collect(ctx->device->gpuDevice, ctx->device->retired_color_tiles, true);
-	deferred_free_advance(ctx);   // idle 后 fence 必已完成，可安全释放队列中的纹理
+	auto* dev = ctx->device;
+	auto* gpu = dev->gpuDevice;
+	const bool idle = ctx->color_tiles.collect(gpu, dev->retired_color_tiles, true);
+	// Other contexts may have retired fences after our idle wait.
+	dev->retired_frame_fences->poll(gpu);
+	if (!idle) return;
+	ctx->frame_submission_uncertain = false;
+	release_completed_frame_fences(gpu, ctx->frame_fences, true);
+	deferred_free_advance(ctx);
 }
 
 void ovg_sort_gradient_stops(vg_gradient_t* grad, float* stops, uint32_t count) {
@@ -2961,23 +3062,23 @@ void deferred_free_push(ovg_ctx_t* ctx, sdl3gpu_texture* tex) {
 static void recycle_fx_sets(ovg_ctx_t* ctx);
 static size_t fx_pending_bytes(const ovg_ctx_t* ctx);
 
-void deferred_free_advance(ovg_ctx_t* r) {
-	if (!r) return;
-	if (r->texq.empty() && r->fxPending.empty()) return;
-	// 依赖上一帧的 fence：未 signaled 则 GPU 可能仍在使用纹理
-	if (r->tex_free_fence && !SDL_QueryGPUFence(r->device->gpuDevice, r->tex_free_fence))
+static bool deferred_free_advance(ovg_ctx_t* r) {
+	auto* gpu = r->device->gpuDevice;
+	release_completed_frame_fences(gpu, r->frame_fences);
+	if (r->texq.empty() && r->fxPending.empty()) return true;
+	if (r->frame_submission_uncertain || !r->frame_fences.empty())
 	{
 		// 特效纹理待回收集合超过预算时强制等待，避免 GPU 落后时显存逐帧增长。
 		// 上限至少为上一帧工作集的 2 倍，避免大 ROI 场景每帧都等待。
-		size_t cap = std::max(r->fxPendingBudget, r->fxPrevFrameBytes * 2);
-		if (fx_pending_bytes(r) <= cap)
-			return;
-		SDL_GPUFence* fences[1] = { r->tex_free_fence };
-		SDL_WaitForGPUFences(r->device->gpuDevice, true, fences, 1);
-	}
-	if (r->tex_free_fence) {
-		SDL_ReleaseGPUFence(r->device->gpuDevice, r->tex_free_fence);
-		r->tex_free_fence = nullptr;
+		const size_t cap = std::max(r->fxPendingBudget, r->fxPrevFrameBytes * 2);
+		if (fx_pending_bytes(r) <= cap) return true;
+		// Still submit base geometry so a later successful frame can
+		// reestablish completion, but do not grow the FX working set.
+		if (r->frame_submission_uncertain) return false;
+		while (!r->frame_fences.empty()) {
+			if (!wait_and_release_frame_fence(gpu, r->frame_fences.front())) return false;
+			r->frame_fences.pop_front();
+		}
 	}
 	for (; r->texq.size();)
 	{
@@ -2990,6 +3091,7 @@ void deferred_free_advance(ovg_ctx_t* r) {
 		r->texq.pop();
 	}
 	recycle_fx_sets(r);
+	return true;
 }
 
 static int build_devres(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, ovg_draw_data_t* kd,
@@ -3413,10 +3515,11 @@ static void prepare_effect(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd,
 
 static bool submit_render_commands(ovg_ctx_t* ctx, SDL_GPUCommandBuffer* cmd, bool atlas_frame)
 {
-	auto* gpu = ctx->device->gpuDevice;
-	if (ctx->tex_free_fence) SDL_ReleaseGPUFence(gpu, ctx->tex_free_fence);
-	ctx->tex_free_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-	const bool submitted = ctx->tex_free_fence != nullptr;
+	auto& fence = ctx->frame_fences.emplace_back(nullptr);
+	fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+	const bool submitted = fence != nullptr;
+	if (!submitted) ctx->frame_fences.pop_back();
+	ctx->frame_submission_uncertain = !submitted;
 	ctx->currentCmdBuf = nullptr;
 	ctx->color_tiles.submitted(submitted);
 	for (auto& s : ctx->fxUsed)
@@ -3450,7 +3553,7 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 	ctx->fxFrameBytes = 0;
 	ctx->fxStatEffects = 0;
 	ctx->fxStatRoiPixels = 0;
-	deferred_free_advance(ctx);   // 帧首尝试释放：此时 fence 为上一帧所提交，可能已完成
+	const bool allow_effects = deferred_free_advance(ctx);
 	ctx->color_tiles.collect(ctx->device->gpuDevice, ctx->device->retired_color_tiles);
 	ctx->fxUsed.clear();
 	size_t total_vbo = 0;
@@ -3475,7 +3578,8 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 		if (atlas_canvas) {
 			// Do not touch legacy images or O1 tiles when a required atlas cannot be uploaded.
 			build_devres(ctx, cmd, kd, scoped, fail_upload, atlas_canvas, true);
-			ctx->scoped_atlases.sample_previous_fence(ctx->device->gpuDevice, ctx->tex_free_fence);
+			auto* previous = ctx->frame_fences.empty() ? nullptr : ctx->frame_fences.back();
+			ctx->scoped_atlases.sample_previous_fence(ctx->device->gpuDevice, previous);
 			if (!ctx->scoped_atlases.ready(atlas_canvas, *kd) || ctx->scoped_atlases.inject_cancel()) {
 				const bool cancelled = SDL_CancelGPUCommandBuffer(cmd) && !ctx->scoped_atlases.inject_failed_cancel();
 				ctx->scoped_atlases.note_cancel(cancelled);
@@ -3523,7 +3627,7 @@ static bool ovg_render_frame_impl(ovg_ctx_t* ctx, ovg_draw_data_t* data, size_t 
 	ctx->gpubuf->end(cmd);
 
 	// 主 RenderPass 之前先完成所有特效的离屏掩码/模糊/合成
-	if (ctx->fxSupported) {
+	if (ctx->fxSupported && allow_effects) {
 		for (size_t d = 0; d < tfb.size(); d++) {
 			auto& item = tfb[d];
 			auto kd = &item.data;
