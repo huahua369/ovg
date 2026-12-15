@@ -1724,6 +1724,94 @@ float vg_measure_text_width(const font_familys_t* ffs, int fontsize, const char*
 	return width;
 }
 
+float vg_text_run_cx::fill_caret_x(const char* text8, int len, float* out_byte_x) const
+{
+	if (!out_byte_x) return _extents.width;
+	for (int i = 0; i <= len; ++i) out_byte_x[i] = 0.0f;
+	if (!text8 || len <= 0) return _extents.width;
+
+	const float width = _extents.width;
+	const int u16_len = (int)_utf16.size();
+
+	// Map each UTF-16 code unit index to the visual pen x of its leading edge.
+	// Segments are stored in visual order; glyphs advance left-to-right within
+	// them. An RTL segment lists glyphs with descending cluster, so cluster c's
+	// leading edge is at (pen + advance).
+	std::vector<float> u16_x((size_t)u16_len + 1, -1.0f);
+	std::vector<int> u16_valid((size_t)u16_len + 1, 0);
+	float pen = 0.0f;
+	for (const auto& seg : _shaped)
+	{
+		const bool rtl = seg.dir == UBIDI_RTL;
+		for (const auto& g : seg.glyphs)
+		{
+			const int c = seg.u16_start + (int)g.cluster;
+			const float adv = std::fabs(g.x_advance);
+			const float lead = rtl ? pen + adv : pen;
+			if (c >= 0 && c <= u16_len && !u16_valid[(size_t)c])
+			{
+				u16_x[(size_t)c] = lead;
+				u16_valid[(size_t)c] = 1;
+			}
+			pen += adv;
+		}
+	}
+	// Fill gaps: code units with no glyph of their own (ligature continuation,
+	// default-ignorable) inherit the previous code unit's caret position.
+	float cursor = 0.0f;
+	for (int i = 0; i <= u16_len; ++i)
+	{
+		if (u16_valid[(size_t)i]) cursor = u16_x[(size_t)i];
+		else u16_x[(size_t)i] = cursor;
+	}
+
+	// End-of-text caret sits at the right edge for LTR flow, left edge for RTL.
+	const bool rtl_para = !_shaped.empty() && _shaped[0].dir == UBIDI_RTL;
+	u16_x[(size_t)u16_len] = rtl_para ? 0.0f : width;
+
+	// Map UTF-8 byte boundaries to UTF-16 indices (1 unit for BMP, 2 for
+	// supplementary), then to the visual x computed above.
+	const auto* bytes = reinterpret_cast<const uint8_t*>(text8);
+	int u16 = 0;
+	for (int i = 0; i < len;)
+	{
+		const float x = u16_x[(size_t)std::min(u16, u16_len)];
+		const int begin = i;
+		UChar32 cp;
+		U8_NEXT_OR_FFFD(bytes, i, len, cp);
+		// Interior bytes of a multi-byte code point are not caret positions;
+		// give them the same x as the code point's leading boundary.
+		for (int b = begin; b < i; ++b) out_byte_x[b] = x;
+		u16 += cp > 0xFFFF ? 2 : 1;
+	}
+	out_byte_x[len] = u16_x[(size_t)u16_len];
+	return width;
+}
+
+float vg_measure_text_carets(const font_familys_t* ffs, int fontsize,
+	const char* text, int len, const text_box_rt* box, float* out_byte_x)
+{
+	if (!out_byte_x) return 0.0f;
+	for (int i = 0; i <= len; ++i) out_byte_x[i] = 0.0f;
+	if (!ffs || !text || len <= 0) return 0.0f;
+
+	// Same shape pipeline as the renderer: new_text_run calls shape() with
+	// ICU bidi + HarfBuzz, honoring word_wrap and bidi defaults.
+	text_st_t tt = {};
+	tt.text = text;
+	tt.text_len = len;
+	text_style_t ts = {};
+	ts.family = const_cast<font_familys_t*>(ffs);
+	ts.fontsize = fontsize > 0 ? fontsize : 1;
+	text_box_rt local_box = {};
+	if (box) local_box = *box;
+	vg_text_run_cx* run = new_text_run(nullptr, &tt, &ts, &local_box);
+	if (!run) return 0.0f;
+	const float width = run->fill_caret_x(text, len, out_byte_x);
+	free_text_run(run);
+	return width;
+}
+
 vg_font_metrics_t vg_get_font_metrics(const font_familys_t* ffs, float font_size)
 {
 	vg_font_metrics_t out = {};
@@ -2953,6 +3041,7 @@ void vg_text_run_cx::shape() {
 		auto& ss = subsegs[it.x];
 		shaped_segment_t out;
 		shape_segment(ss.start, ss.len, ss.dir, ss.font, ss.fontsize, out);
+		out.u16_start = ss.start;
 		if (tdir == out.dir) {
 			vmsize.back() += out.width_px;
 		}
@@ -3015,6 +3104,8 @@ void vg_text_run_cx::shape() {
 void vg_text_run_cx::shape_segment(int u16_start, int u16_len, int  dir0, hb_font_t* font, int fontsize, shaped_segment_t& out)
 {
 	out.dir = dir0;
+	out.u16_start = u16_start;
+	out.u16_len = u16_len;
 	out.glyphs.clear();
 	out.width_px = 0.0f;
 	if (!font || u16_len <= 0) return;
@@ -3041,6 +3132,7 @@ void vg_text_run_cx::shape_segment(int u16_start, int u16_len, int  dir0, hb_fon
 	for (unsigned int i = 0; i < count; ++i) {
 		vg_glyph_info_t g;
 		g.glyph_id = info[i].codepoint;
+		g.cluster = info[i].cluster;
 		g.x_offset = (float)pos[i].x_offset * scale;
 		g.y_offset = (float)-pos[i].y_offset * scale;
 		g.x_advance = (float)pos[i].x_advance * scale;

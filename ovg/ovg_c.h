@@ -1152,6 +1152,18 @@ vec3 get_font_extents(hb_font_t * font, int height, bool vert);
 float vg_measure_text_width(const font_familys_t * ffs, int fontsize, const char* text, int len);
 vg_font_metrics_t vg_get_font_metrics(const font_familys_t * ffs, float font_size);
 
+/* Shaped caret metrics for text editors. Runs the exact same shape() pipeline
+ * as rendering (ICU bidi + HarfBuzz shaping + the same text_box_rt settings),
+ * then reports, for each UTF-8 byte boundary [0..len], the visual x offset
+ * measured from the left edge of the shaped line. Callers can therefore place
+ * carets, selections and hit-tests at the same positions the glyphs are drawn,
+ * including Arabic joining and mixed-direction runs.
+ *
+ * out_byte_x must have room for (len + 1) floats; out_byte_x[b] is the visual
+ * x for byte boundary b. Returns the shaped line width. */
+float vg_measure_text_carets(const font_familys_t* ffs, int fontsize,
+	const char* text, int len, const text_box_rt* box, float* out_byte_x);
+
 /* Visit shaped glyph ink bounds as {x,y,w,h} relative to an explicitly
  * positioned first baseline. Coordinates are device pixels and y-down.
  * This uses OpenType glyph extents (conservative bounds, not contour tests). */

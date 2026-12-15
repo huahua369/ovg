@@ -239,6 +239,7 @@ private:
 
 struct vg_glyph_info_t {
 	uint32_t  glyph_id;
+	uint32_t  cluster = 0;   // UTF-16 logical index this glyph was shaped from
 	float     x_offset;
 	float     y_offset;
 	float     x_advance;
@@ -295,6 +296,8 @@ struct shaped_segment_t {
 	std::vector<vg_glyph_info_t> glyphs;  // 相对 x=0 的局部坐标
 	int width_px;								// 像素宽度 
 	int dir;
+	int u16_start = 0;                       // absolute UTF-16 index of this segment's first code unit
+	int u16_len = 0;                         // UTF-16 code units covered by this segment
 	bool new_line = false;
 };
 struct layout_options {
@@ -351,6 +354,10 @@ public:
 
 	// 执行 shape + 缓存 lookup（内部调 set_text/set_font 后自动调）
 	void shape();
+
+	// Fill out_byte_x[b] with the shaped visual x for UTF-8 byte boundary b
+	// (b in [0, text_len]); returns the shaped line width. Call after shape().
+	float fill_caret_x(const char* text8, int len, float* out_byte_x) const;
 
 	// 清除所有缓存引用（字体变了时调用，不释放 atlas 数据）
 	void clear_glyphs();
