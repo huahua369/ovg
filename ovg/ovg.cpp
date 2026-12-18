@@ -1408,7 +1408,11 @@ void ovg_curve_to(ovg_path_t* path, float x1, float y1, float x2, float y2, floa
 	float sx = 1, sy = 1;
 	if (path->t)
 		_matrix_get_scale(&path->t->pushConsts.mat, &sx, &sy);
-	float distanceTolerance = fabs(0.25f / fmaxf(sx, sy));
+	// 扁平判据 (d2+d3)^2 <= (dx^2+dy^2)*tol 里的 d 是叉积（长度^2），
+	// 因此 tol 必须是长度^2 量纲：0.25/scale^2。只除一次 scale 会让屏幕弦高
+	// 误差随 sqrt(zoom) 增长，高倍缩放下圆角与圆露出明显折线。
+	const float scale = fmaxf(fmaxf(sx, sy), 1.0e-4f);
+	const float distanceTolerance = 0.25f / (scale * scale);
 	_recursive_bezier(path, distanceTolerance, cp.x, cp.y, x1, y1, x2, y2, x3, y3, 0);
 	_add_point(path, x3, y3);
 	_set_curve_end(path);
