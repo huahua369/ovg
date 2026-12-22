@@ -779,7 +779,7 @@ void _set_curve_end(ovg_path_t* ctx) {
 #endif
 bool _path_is_closed(ovg_path_t* ctx, uint32_t ptrPath) { return ctx->pathes[ptrPath] & PATH_CLOSED_BIT; }
 void _add_point(ovg_path_t* ctx, float x, float y) {
-	if (isnan(x) || isnan(y)) {
+	if (std::isnan(x) || std::isnan(y)) {
 		return;
 	}
 	glm::vec2 v = { x, y };
@@ -1032,7 +1032,7 @@ void _elliptic_arc(ovg_path_t* ctx, float x1, float y1, float x2, float y2, bool
 	glm::vec2   u = _v2_unit_x;
 	glm::vec2   v = { (p1.x - cp.x) / rx, (p1.y - cp.y) / ry };
 	double sa = acosf(glm::dot(u, v) / (fabsf(glm::length(v)) * fabsf(glm::length(u))));
-	if (isnan((float)sa))
+	if (std::isnan((float)sa))
 		sa = M_PI;
 	if (u.x * v.y - u.y * v.x < 0)
 		sa = -sa;
@@ -1040,7 +1040,7 @@ void _elliptic_arc(ovg_path_t* ctx, float x1, float y1, float x2, float y2, bool
 	u = v;
 	v = glm::vec2{ (-p1.x - cp.x) / rx, (-p1.y - cp.y) / ry };
 	double delta_theta = acosf(glm::dot(u, v) / (fabsf(glm::length(v)) * fabsf(glm::length(u))));
-	if (isnan((float)delta_theta))
+	if (std::isnan((float)delta_theta))
 		delta_theta = M_PI;
 	if (u.x * v.y - u.y * v.x < 0)
 		delta_theta = -delta_theta;
@@ -1249,8 +1249,8 @@ void ovg_rel_line_to(ovg_path_t* path, float dx, float dy)
 float ovg_arc_length_general(float xc, float yc, float radius, float a1, float a2, bool clockwise)
 {
 	// 参数校验
-	if (isnan(radius) || isinf(radius) || radius < 0.f ||
-		isnan(a1) || isinf(a1) || isnan(a2) || isinf(a2))
+	if (std::isnan(radius) || std::isinf(radius) || radius < 0.f ||
+		std::isnan(a1) || std::isinf(a1) || std::isnan(a2) || std::isinf(a2))
 		return 0.f;
 
 	// 2π 必须用 float 常量比较：delta 是 float，float(2π)=6.28318548 比
@@ -1280,7 +1280,7 @@ void ovg_arc(ovg_path_t* path, float xc, float yc, float radius, float a1, float
 	if (!path)
 		return;
 	// 上游状态损坏（垃圾半径/角度）会让下面两个 while 无限加点或无法归一化
-	if (isnan(radius) || isinf(radius) || radius < 0.f || isnan(a1) || isinf(a1) || isnan(a2) || isinf(a2))
+	if (std::isnan(radius) || std::isinf(radius) || radius < 0.f || std::isnan(a1) || std::isinf(a1) || std::isnan(a2) || std::isinf(a2))
 		return;
 	while (a2 < a1) // positive arc must have a1<a2
 		a2 += 2.f * M_PI;
@@ -1335,7 +1335,7 @@ void ovg_arc_negative(ovg_path_t* path, float xc, float yc, float radius, float 
 		return;
 	auto ctx = path;
 	// 同 ovg_arc：状态损坏防护 + 细分点数上限
-	if (isnan(radius) || isinf(radius) || radius < 0.f || isnan(a1) || isinf(a1) || isnan(a2) || isinf(a2))
+	if (std::isnan(radius) || std::isinf(radius) || radius < 0.f || std::isnan(a1) || std::isinf(a1) || std::isnan(a2) || std::isinf(a2))
 		return;
 
 	while (a2 > a1)
@@ -6351,16 +6351,16 @@ void flex_item::layout_item(float width, float height)
 		// directly and are skipped during layout.
 		if (child->position == flex_position::POS_ABSOLUTE) {
 #define ABSOLUTE_SIZE(val, pos1, pos2, dim) \
-            (!isnan(val) \
+            (!std::isnan(val) \
              ? val \
-             : (!isnan(pos1) && !isnan(pos2) \
+             : (!std::isnan(pos1) && !std::isnan(pos2) \
                  ? dim - pos2 - pos1 \
                  : 0))
 
 #define ABSOLUTE_POS(pos1, pos2, size, dim) \
-            (!isnan(pos1) \
+            (!std::isnan(pos1) \
              ? pos1 \
-             : (!isnan(pos2) \
+             : (!std::isnan(pos2) \
                  ? dim - size - pos2 \
                  : 0))
 
@@ -6396,13 +6396,13 @@ void flex_item::layout_item(float width, float height)
 		child->frame[3] = child->height;
 
 		// Main axis size defaults to 0.
-		if (isnan(CHILD_SIZE(child))) {
+		if (std::isnan(CHILD_SIZE(child))) {
 			CHILD_SIZE(child) = 0;
 		}
 
 		// Cross axis size defaults to the parent's size (or line size in wrap
 		// mode, which is calculated later on).
-		if (isnan(CHILD_SIZE2(child))) {
+		if (std::isnan(CHILD_SIZE2(child))) {
 			if (layout->wrap) {
 				layout->need_lines = true;
 			}
@@ -6428,14 +6428,14 @@ void flex_item::layout_item(float width, float height)
 					continue;
 				}
 				float val = size[j];
-				if (!isnan(val)) {
+				if (!std::isnan(val)) {
 					child->frame[size_off] = val;
 				}
 			}
 		}
 
 		// Honor the `basis' property which overrides the main-axis size.
-		if (!(isnan(child->basis) || child->basis < 0)) {
+		if (!(std::isnan(child->basis) || child->basis < 0)) {
 			assert(child->basis >= 0);
 			CHILD_SIZE(child) = child->basis;
 		}
@@ -6456,7 +6456,7 @@ void flex_item::layout_item(float width, float height)
 			}
 
 			float child_size2 = CHILD_SIZE2(child);
-			if (!isnan(child_size2) && child_size2 > layout->line_dim) {
+			if (!std::isnan(child_size2) && child_size2 > layout->line_dim) {
 				layout->line_dim = child_size2;
 			}
 		}
@@ -6519,7 +6519,7 @@ void flex_item::layout_item(float width, float height)
 					// Should not be re-positioned.
 					continue;
 				}
-				if (isnan(CHILD_SIZE2(child))) {
+				if (std::isnan(CHILD_SIZE2(child))) {
 					// If the child's cross axis size hasn't been set it, it
 					// defaults to the line size.
 					CHILD_SIZE2(child) = line->size
@@ -6553,8 +6553,8 @@ void flex_item::layout_item(float width, float height)
 void flex_item::layout()
 {
 	assert(parent == NULL);
-	assert(!isnan(width));
-	assert(!isnan(height));
+	assert(!std::isnan(width));
+	assert(!std::isnan(height));
 	assert(self_sizing == NULL);
 	layout_item(width, height);
 }

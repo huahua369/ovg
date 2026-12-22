@@ -21,4 +21,4 @@ pkg_check_modules(HARFBUZZ_RASTER REQUIRED IMPORTED_TARGET harfbuzz-raster)
 add_library(libovg STATIC ${OVG_SOURCES})
 target_link_libraries(libovg PUBLIC glm::glm-header-only harfbuzz::harfbuzz PkgConfig::HARFBUZZ_RASTER Fontconfig::Fontconfig)
 
-target_include_directories(libovg PRIVATE "tess2/Include"})
+target_include_directories(libovg PRIVATE "tess2/include")

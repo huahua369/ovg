@@ -30,7 +30,7 @@
 */
 
 #include <stddef.h>
-#include "../Include/tesselator.h"
+#include "../include/tesselator.h"
 #include "bucketalloc.h"
 #include "sweep.h"
 #include "dict.h"
