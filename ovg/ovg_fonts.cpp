@@ -294,12 +294,22 @@ icu_lib_t* get_icu(int v)
 			std::string dlln = "libicuuc";
 			std::string dlln0 = "icudt";
 			int v1 = v;
+#if defined(_WIN32)
 			auto so = loadso("icu");
 			if (!so) {
 				so = loadso("libicu");
 				if (!so)
 					break;
 			}
+#else
+			// Linux 发行版的 ICU 主库名为 libicuuc.so（libicu.so 不存在），先试它。
+			auto so = loadso(dlln.c_str());
+			if (!so) {
+				so = loadso("libicu");
+				if (!so)
+					break;
+			}
+#endif
 			std::string n;
 			void* uc = 0;
 
