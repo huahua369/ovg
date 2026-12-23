@@ -2318,7 +2318,7 @@ bool ovg_begin_pass(ovg_ctx_t* ctx, vg_fbo_t* fbo, bool clearAll) {
 	ctx->currentVgPipeIndex = -1;
 
 	// 设置视口 
-	SDL_Rect rc = { 0, 0, fbo->width, fbo->height };
+	SDL_Rect rc = { 0, 0, static_cast<int>(fbo->width), static_cast<int>(fbo->height) };
 	set_viewport2d(renderPass, glm::ivec2(fbo->width, fbo->height));
 	SDL_SetGPUScissor(renderPass, &rc);
 	ctx->cmdStarted = true;
@@ -2522,7 +2522,7 @@ void cmd_draw_full_screen_quad_sdl3(vg_fbo_t* fbo, SDL_GPURenderPass* pass, vgcm
 #if defined(_DEBUG)
 	SDL_PushGPUDebugGroup(fbo->cmd, "_draw_full_screen_quad");
 #endif
-	SDL_Rect bounds = { 0,0,fbo->width, fbo->height };
+	SDL_Rect bounds = { 0,0,static_cast<int>(fbo->width), static_cast<int>(fbo->height) };
 	if (scissor) {
 		SDL_Rect r = { (int32_t)glm::max((int)scissor->x, 0), (int32_t)glm::max((int)scissor->y, 0),
 					 (int32_t)glm::max((int)scissor->z - (int32_t)scissor->x + 1, 1),
