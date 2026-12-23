@@ -13,7 +13,8 @@ struct main_Result_0
     float4 Src_0 [[user(TEXCOORD_1)]];
     int PatType_0 [[user(TEXCOORD_2)]];
     float Opacity_0 [[user(TEXCOORD_3)]];
-    matrix<float,int(2),int(3)>  Mat_0 [[user(TEXCOORD_4)]];
+    float3 MatRow0_0 [[user(TEXCOORD_4)]];
+    float3 MatRow1_0 [[user(TEXCOORD_5)]];
 };
 
 
@@ -60,7 +61,8 @@ struct VSOutput_0
     float4 Src_1;
     [[flat]] int PatType_1;
     [[flat]] float Opacity_1;
-    matrix<float,int(2),int(3)>  Mat_1;
+    float3 MatRow0_1;
+    float3 MatRow1_1;
 };
 
 
@@ -81,34 +83,35 @@ struct VSOutput_0
     for(;;)
     {
 
-#line 66 "avg.slang.h"
+#line 69 "avg.slang.h"
         thread VSOutput_0 output_0;
         int _S3 = ((&kernelContext_0)->pc_0->fullScreenQuad_srcType_0) & int(255);
 
-#line 67
+#line 70
         (&output_0)->PatType_1 = _S3;
-        (&output_0)->Mat_1 = matrix<float,int(2),int(3)> ((&kernelContext_0)->pc_0->matInv_0.data_0[int(0)][int(0)], (&kernelContext_0)->pc_0->matInv_0.data_0[int(1)][int(0)], (&kernelContext_0)->pc_0->matInv_0.data_0[int(2)][int(0)], (&kernelContext_0)->pc_0->matInv_0.data_0[int(0)][int(1)], (&kernelContext_0)->pc_0->matInv_0.data_0[int(1)][int(1)], (&kernelContext_0)->pc_0->matInv_0.data_0[int(2)][int(1)]);
+        (&output_0)->MatRow0_1 = float3((&(&kernelContext_0)->pc_0->matInv_0)->data_0[int(0)][int(0)], (&(&kernelContext_0)->pc_0->matInv_0)->data_0[int(1)][int(0)], (&(&kernelContext_0)->pc_0->matInv_0)->data_0[int(2)][int(0)]);
+        (&output_0)->MatRow1_1 = float3((&(&kernelContext_0)->pc_0->matInv_0)->data_0[int(0)][int(1)], (&(&kernelContext_0)->pc_0->matInv_0)->data_0[int(1)][int(1)], (&(&kernelContext_0)->pc_0->matInv_0)->data_0[int(2)][int(1)]);
 
-#line 68
+#line 72
         float4 _S4;
         if(_S3 == int(0))
         {
 
-#line 69
+#line 73
             _S4 = _S1.inColor_0;
 
-#line 69
+#line 73
         }
         else
         {
 
-#line 69
+#line 73
             _S4 = (&kernelContext_0)->pc_0->source_0;
 
-#line 69
+#line 73
         }
 
-#line 69
+#line 73
         (&output_0)->Src_1 = _S4;
         (&output_0)->Opacity_1 = (&kernelContext_0)->pc_0->opacity_0;
 
@@ -117,7 +120,7 @@ struct VSOutput_0
             (&output_0)->pos_1 = float4(_S1.inPos_0, 0.0, 1.0);
             (&output_0)->UV_1 = float2(0.0, 0.0);
 
-#line 75
+#line 79
             _S2 = output_0;
             break;
         }
@@ -127,33 +130,36 @@ struct VSOutput_0
 
         (&output_0)->pos_1 = float4((((float3(_S1.inPos_0, 1.0)) * (matrix<float,int(2),int(3)> ((&kernelContext_0)->pc_0->mat_0.data_0[int(0)][int(0)], (&kernelContext_0)->pc_0->mat_0.data_0[int(1)][int(0)], (&kernelContext_0)->pc_0->mat_0.data_0[int(2)][int(0)], (&kernelContext_0)->pc_0->mat_0.data_0[int(0)][int(1)], (&kernelContext_0)->pc_0->mat_0.data_0[int(1)][int(1)], (&kernelContext_0)->pc_0->mat_0.data_0[int(2)][int(1)])))) * float2(2.0)  / (&kernelContext_0)->pc_0->size_0 - float2(1.0) , 0.0, 1.0);
 
-#line 82
+#line 86
         _S2 = output_0;
         break;
     }
 
-#line 83
+#line 87
     thread main_Result_0 _S5;
 
-#line 83
+#line 87
     (&_S5)->pos_0 = _S2.pos_1;
 
-#line 83
+#line 87
     (&_S5)->UV_0 = _S2.UV_1;
 
-#line 83
+#line 87
     (&_S5)->Src_0 = _S2.Src_1;
 
-#line 83
+#line 87
     (&_S5)->PatType_0 = _S2.PatType_1;
 
-#line 83
+#line 87
     (&_S5)->Opacity_0 = _S2.Opacity_1;
 
-#line 83
-    (&_S5)->Mat_0 = _S2.Mat_1;
+#line 87
+    (&_S5)->MatRow0_0 = _S2.MatRow0_1;
 
-#line 83
+#line 87
+    (&_S5)->MatRow1_0 = _S2.MatRow1_1;
+
+#line 87
     return _S5;
 }
 

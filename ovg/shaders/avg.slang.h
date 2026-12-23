@@ -13,7 +13,10 @@ struct VSOutput
 	float4 Src : TEXCOORD1;
 	nointerpolation int   PatType : TEXCOORD2;
 	nointerpolation float Opacity : TEXCOORD3;
-	float2x3  Mat : TEXCOORD4;
+	// 矩阵不能作 Metal varying（MSL 非法类型），拆成逆矩阵的两行传递，
+	// 片元侧用 dot 与两行求点积，等价于原来的 mul(Mat, float3(p, 1))。
+	float3 MatRow0 : TEXCOORD4;
+	float3 MatRow1 : TEXCOORD5;
 };
 
 struct uboGrad_
@@ -65,7 +68,8 @@ VSOutput main(VSInput input)
 {
 	VSOutput output;
 	output.PatType = pc.fullScreenQuad_srcType & SRCTYPE_MASK;
-	output.Mat = pc.matInv;
+	output.MatRow0 = pc.matInv[0];
+	output.MatRow1 = pc.matInv[1];
 	output.Src = output.PatType == SOLID ? input.inColor : pc.source;
 	output.Opacity = pc.opacity;
 
@@ -307,7 +311,7 @@ float4 gpu_sample_mesh(float2 renderCoord, float2 box, int stop_count, int exten
 	t = gpu_extend_t(t, extend);
 	return gpu_eval_stops(stop_count, t);
 }
-float4 gpu_paint(float2 renderCoord, float4 inSrc, float2x3 inMat, int inPatType)
+float4 gpu_paint(float2 renderCoord, float4 inSrc, float3 inMatRow0, float3 inMatRow1, int inPatType)
 {
 	float2 box = inSrc.xy; 	// 画布大小,一般用最大值
 	box *= uboGrad.scale;
@@ -318,7 +322,8 @@ float4 gpu_paint(float2 renderCoord, float4 inSrc, float2x3 inMat, int inPatType
 	switch (inPatType) {
 	case SURFACE:
 		float2 p = (renderCoord.xy - inSrc.xy);
-		float2 uv = mul(inMat, float3(p, 1.0));
+		float3 pv = float3(p, 1.0);
+		float2 uv = float2(dot(pv, inMatRow0), dot(pv, inMatRow1));
 		uv /= inSrc.zw;
 		/*if (uv.x < 0 || uv.y < 0 || uv.x > 1 || uv.y > 1)
 			discard;*/
@@ -350,7 +355,7 @@ float4 fragMain(VSOutput input)
 		c = gpu_sample_colr_linear(t) * source.Sample(input.UV).a;
 	}
 	else
-		c = gpu_paint(input.pos.xy, input.Src, input.Mat, input.PatType);
+		c = gpu_paint(input.pos.xy, input.Src, input.MatRow0, input.MatRow1, input.PatType);
 	c *= input.Opacity;
 	return c;
 }
