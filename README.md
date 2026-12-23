@@ -591,23 +591,26 @@ typedef struct mem_resource_t {
 
 ## 构建与集成
 
-OVG 为头文件 + 实现分离设计。典型的集成方式：
+OVG 为头文件 + 实现分离设计，可安装为独立 CMake 包（`ovg::ovg`）：
 
-```bash
-# 将 ovg/ 目录加入包含路径
-gcc -I./ovg main.c ovg/ovg_c.c -o my_app
+```cmake
+find_package(ovg CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE ovg::ovg)
 
-# 或作为 CMake 子项目
-add_subdirectory(ovg)
-target_link_libraries(my_app ovg)
+# 或作为 CMake 子项目集成（构建树内同样提供 ovg::ovg 别名）
+add_subdirectory(third_party/ovg)
+target_link_libraries(my_app PRIVATE ovg::ovg)
 ```
 
-依赖（视后端选择）：
+构建选项：`OVG_ENABLE_SDL3_GPURenderer`（默认 `ON`，编译自带 SDL3 GPU 渲染器，纯记录/度量消费方关掉后不依赖 SDL3）、`OVG_ENABLE_SAMPLE`（默认 `OFF`）。
 
-- **SDL3**（`SDL_GPU` 纹理格式枚举依赖） — 可选，取决于后端
-- **HarfBuzz** — 文本 shaping（`hb_font_t`、`hb_set_t`）
+依赖：
+
+- **SDL3**（`SDL_GPU` 纹理格式枚举依赖） — 可选，仅 `OVG_ENABLE_SDL3_GPURenderer=ON` 或示例时需要
+- **HarfBuzz**（含 `harfbuzz-raster`）— 文本 shaping（`hb_font_t`、`hb_set_t`）
 - **GLM**（C++ 侧）— 矩阵/向量类型别名
-- **C99 / C++17** 编译器
+- **Fontconfig**
+- **C99 / C++23** 编译器（公开目标以 `cxx_std_23` 传递）
 
 ---
 

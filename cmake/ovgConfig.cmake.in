@@ -1,0 +1,20 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+find_dependency(glm CONFIG)
+find_dependency(harfbuzz CONFIG)
+find_dependency(Fontconfig)
+find_dependency(PkgConfig)
+
+if(NOT TARGET PkgConfig::HARFBUZZ_RASTER)
+    pkg_check_modules(HARFBUZZ_RASTER REQUIRED IMPORTED_TARGET harfbuzz-raster)
+endif()
+
+if(@OVG_ENABLE_SDL3_GPURenderer@)
+    find_dependency(SDL3 CONFIG)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/ovgTargets.cmake")
+
+check_required_components(ovg)
